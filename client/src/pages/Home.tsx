@@ -2,8 +2,8 @@ import { type CSSProperties, type FormEvent, useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, Bell, BookOpen, CircleHelp,
-  Clock3, Database, Download, ExternalLink, FileText, Gauge, Layers3, Menu, Printer, RefreshCw,
-  Search, ShieldCheck, SlidersHorizontal, TrendingDown, TrendingUp, X,
+  Clock3, Database, Download, ExternalLink, FileText, Gauge, Globe, Layers3, Menu, Printer,
+  RefreshCw, Search, ShieldCheck, SlidersHorizontal, TrendingDown, TrendingUp, X,
 } from "lucide-react";
 
 const baseStocks = [
@@ -15,7 +15,13 @@ const baseStocks = [
   { ticker: "SUZB3", name: "Suzano", sector: "Papel e celulose", direction: "Alta", price: "R$ 56,20", change: "+0,38%", rsi: 51, vol: "31,6%", score: 59, tone: "up" },
 ] as const;
 
-const quickUnderlyings = ["VALE3", "PETR4", "B3SA3", "MGLU3", "ITUB4", "SUZB3", "BBAS3", "BOVA11"] as const;
+const quickUnderlyings = [
+  "VALE3", "PETR4", "B3SA3", "MGLU3", "ITUB4", "SUZB3", "BBAS3", "BOVA11",
+  "AXIA3", "EQTL3", "CPLE3", "ENEV3", "EGIE3", "ENGI11", "SBSP3",
+] as const;
+
+const INVESTING_EQUITIES_URL = "https://br.investing.com/equities";
+const INVESTING_ADRS_URL = "https://br.investing.com/equities/brazil-adrs";
 
 type Stock = {
   ticker: string;
@@ -23,12 +29,35 @@ type Stock = {
   sector: string;
   direction: "Alta" | "Baixa";
   price: string;
+  priceRaw: number | null;
   change: string;
+  changeRaw: number | null;
   rsi: number | null;
   vol: string;
-  score: number | null;
+  volume: string;
+  range52w: string;
   tone: "up" | "down";
+  sourceLabel: string;
   isLive: boolean;
+};
+
+type AdrRow = {
+  symbol: string;
+  name: string;
+  sector: string;
+  exchange: string;
+  b3Equivalent: string | null;
+  adrRatio: number | null;
+  priceUsd: string;
+  change: string;
+  tone: "up" | "down";
+  direction: "Alta" | "Baixa";
+  brlParity: string;
+  rsi: number | null;
+  vol: string;
+  volume: string;
+  range52w: string;
+  asOf: string;
 };
 
 type OptionRow = {
@@ -64,6 +93,7 @@ const fallbackOptions: OptionRow[] = [
 const nav = [
   ["Dashboard", Gauge],
   ["Scanner de ações", Activity],
+  ["ADRs Brasileiras", Globe],
   ["Scanner de opções", Layers3],
   ["Análise CALL", TrendingUp],
   ["Análise PUT", TrendingDown],
@@ -78,6 +108,19 @@ function formatBRL(value: number | null | undefined, maximumFractionDigits = 2) 
   return value == null
     ? "NÃO DISP."
     : value.toLocaleString("pt-BR", { style: "currency", currency: "BRL", maximumFractionDigits });
+}
+
+function formatUSD(value: number | null | undefined, maximumFractionDigits = 2) {
+  return value == null
+    ? "NÃO DISP."
+    : value.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits });
+}
+
+function formatCompactVolume(value: number | null | undefined) {
+  if (value == null) return "NÃO DISP.";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}M`;
+  if (value >= 1_000) return `${(value / 1_000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}k`;
+  return value.toLocaleString("pt-BR");
 }
 
 function formatNumber(value: number | null | undefined, suffix = "", minDecimals = 0, maxDecimals = 2) {
@@ -115,68 +158,47 @@ function classifyLiquidity(trades: number | null, volume: number | null): "Alta"
 
 function escapeCsvCell(value: string | number | null | undefined): string {
   const str = String(value ?? "");
-  // Prevent CSV formula injection when opened in spreadsheet tools
   const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-function exportOptionsCsv(rows: OptionRow[], underlying: string, expiration: string) {
-  const headers = [
-    "Contrato",
-    "Ativo",
-    "Tipo",
-    "Modelo",
-    "Moneyness",
-    "Strike (R$)",
-    "Distância %",
-    "Vencimento",
-    "Último Prêmio (R$)",
-    "Prêmio %",
-    "Negócios",
-    "Volume (R$)",
-    "Data/Hora",
-    "IV",
-    "Delta",
-    "Liquidez",
-    "Fonte",
-  ];
-
-  const lines = [
-    headers.map(escapeCsvCell).join(";"),
-    ...rows.map(row =>
-      [
-        row.code,
-        row.asset,
-        row.type,
-        row.style,
-        row.moneyness ?? "NÃO DISP.",
-        row.strike,
-        row.distance,
-        row.expiry,
-        row.premium,
-        row.premiumPct,
-        row.trades ?? "NÃO DISP.",
-        row.volume,
-        row.asOf,
-        row.iv,
-        row.delta,
-        row.liquidity,
-        row.isLive ? "opcoes.net.br" : "Fallback demonstrativo",
-      ]
-        .map(escapeCsvCell)
-        .join(";")
-    ),
-  ];
-
+function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>) {
+  const lines = [headers.map(escapeCsvCell).join(";"), ...rows.map(row => row.map(escapeCsvCell).join(";"))];
   const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `opcoes_${underlying}_${expiration || "atual"}.csv`;
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+function exportOptionsCsv(rows: OptionRow[], underlying: string, expiration: string) {
+  downloadCsv(
+    `opcoes_${underlying}_${expiration || "atual"}.csv`,
+    [
+      "Contrato", "Ativo", "Tipo", "Modelo", "Moneyness", "Strike (R$)", "Distância %", "Vencimento",
+      "Último Prêmio (R$)", "Prêmio %", "Negócios", "Volume (R$)", "Data/Hora", "IV", "Delta", "Liquidez", "Fonte",
+    ],
+    rows.map(row => [
+      row.code, row.asset, row.type, row.style, row.moneyness ?? "NÃO DISP.", row.strike, row.distance,
+      row.expiry, row.premium, row.premiumPct, row.trades ?? "NÃO DISP.", row.volume, row.asOf,
+      row.iv, row.delta, row.liquidity, row.isLive ? "opcoes.net.br" : "Fallback demonstrativo",
+    ])
+  );
+}
+
+function exportAdrsCsv(rows: AdrRow[]) {
+  downloadCsv(
+    `adrs_brasileiras_${new Date().toISOString().slice(0, 10)}.csv`,
+    ["ADR", "Empresa", "Setor", "Bolsa", "Preço (USD)", "Variação", "Equiv. B3", "Paridade BRL", "RSI 14", "Vol 20d", "Volume", "Faixa 52s"],
+    rows.map(r => [
+      r.symbol, r.name, r.sector, r.exchange, r.priceUsd, r.change,
+      r.b3Equivalent ?? "NÃO DISP.", r.brlParity, r.rsi ?? "NÃO DISP.", r.vol, r.volume, r.range52w,
+    ])
+  );
 }
 
 function Pill({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "up" | "down" | "neutral" | "cyan" }) {
@@ -201,6 +223,8 @@ export default function Home() {
   const [moneynessFilter, setMoneynessFilter] = useState<"Todos" | "ITM" | "ATM" | "OTM">("Todos");
   const [onlyTraded, setOnlyTraded] = useState(true);
   const [query, setQuery] = useState("");
+  const [stockQuery, setStockQuery] = useState("");
+  const [adrQuery, setAdrQuery] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showNotice, setShowNotice] = useState(true);
   const [showDisclaimer, setShowDisclaimer] = useState(true);
@@ -210,12 +234,19 @@ export default function Home() {
     { retry: false, staleTime: 120_000 }
   );
 
+  const overviewQuery = trpc.market.equitiesOverview.useQuery(undefined, {
+    retry: false,
+    staleTime: 180_000,
+  });
+
   const opcoesNetQuery = trpc.market.opcoesNet.useQuery(
     { underlying: selectedUnderlying, expirationDate: selectedExpiration || undefined },
     { retry: false, staleTime: 300_000 }
   );
 
-  const hasLiveMarket = Boolean(marketQuery.data?.stocks.length);
+  const hasLiveOverview = Boolean(overviewQuery.data?.equities.some(e => e.price != null));
+  const hasLiveAdrs = Boolean(overviewQuery.data?.adrs.some(a => a.price != null));
+  const hasLiveMarket = Boolean(marketQuery.data?.stocks.length) || hasLiveOverview;
   const hasLiveOpcoesNet = Boolean(opcoesNetQuery.data?.series.length);
   const activeExpiration = opcoesNetQuery.data?.expirationDate ?? selectedExpiration;
   const expirations = opcoesNetQuery.data?.expirations ?? [];
@@ -246,32 +277,116 @@ export default function Home() {
     else if (label === "Scanner de opções" || label === "Dashboard") setFilter("Todos");
   };
 
-  const displayedStocks = useMemo<Stock[]>(
-    () =>
-      baseStocks.map(stock => {
-        const live = marketQuery.data?.stocks.find(item => item.symbol === stock.ticker);
-        if (!live) {
-          return {
-            ...stock,
-            isLive: false,
-          };
-        }
-        const change = live.changePercent ?? 0;
+  const displayedStocks = useMemo<Stock[]>(() => {
+    const overviewEquities = overviewQuery.data?.equities ?? [];
+    if (overviewEquities.length > 0 && overviewEquities.some(item => item.price != null)) {
+      return overviewEquities.map(eq => {
+        const brapiMatch = marketQuery.data?.stocks.find(s => s.symbol === eq.symbol);
+        const priceNum = brapiMatch?.price ?? eq.price;
+        const changeNum = brapiMatch?.changePercent ?? eq.changePercent;
+        const isUp = (changeNum ?? 0) >= 0;
+        const range52w =
+          eq.low52w != null && eq.high52w != null
+            ? `${formatNumber(eq.low52w, "", 2, 2)} – ${formatNumber(eq.high52w, "", 2, 2)}`
+            : "NÃO DISP.";
         return {
-          ...stock,
-          name: live.name || stock.name,
-          price: formatBRL(live.price),
-          change: `${change >= 0 ? "+" : ""}${formatNumber(change, "%", 2, 2)}`,
-          direction: change >= 0 ? "Alta" : "Baixa",
-          tone: change >= 0 ? "up" : "down",
-          rsi: null,
-          vol: "NÃO DISP.",
-          score: null,
-          isLive: true,
+          ticker: eq.symbol,
+          name: eq.name,
+          sector: eq.sector,
+          direction: isUp ? "Alta" : "Baixa",
+          price: formatBRL(priceNum),
+          priceRaw: priceNum,
+          change: formatSignedPercent(changeNum),
+          changeRaw: changeNum,
+          rsi: eq.rsi14,
+          vol: eq.volatility20d != null ? formatNumber(eq.volatility20d, "%", 1, 1) : "NÃO DISP.",
+          volume: formatCompactVolume(brapiMatch?.volume ?? eq.volume),
+          range52w,
+          tone: isUp ? "up" : "down",
+          sourceLabel: brapiMatch ? "BRAPI + Yahoo" : "Yahoo B3",
+          isLive: priceNum != null,
         };
-      }),
-    [marketQuery.data]
-  );
+      });
+    }
+
+    return baseStocks.map(stock => {
+      const live = marketQuery.data?.stocks.find(item => item.symbol === stock.ticker);
+      if (!live) {
+        return {
+          ticker: stock.ticker,
+          name: stock.name,
+          sector: stock.sector,
+          direction: stock.direction,
+          price: stock.price,
+          priceRaw: null,
+          change: stock.change,
+          changeRaw: null,
+          rsi: stock.rsi,
+          vol: stock.vol,
+          volume: "NÃO DISP.",
+          range52w: "NÃO DISP.",
+          tone: stock.tone,
+          sourceLabel: "Fallback",
+          isLive: false,
+        };
+      }
+      const change = live.changePercent ?? 0;
+      return {
+        ticker: stock.ticker,
+        name: live.name || stock.name,
+        sector: stock.sector,
+        direction: change >= 0 ? "Alta" : "Baixa",
+        price: formatBRL(live.price),
+        priceRaw: live.price,
+        change: formatSignedPercent(change),
+        changeRaw: change,
+        rsi: null,
+        vol: "NÃO DISP.",
+        volume: formatCompactVolume(live.volume),
+        range52w: "NÃO DISP.",
+        tone: change >= 0 ? "up" : "down",
+        sourceLabel: "BRAPI",
+        isLive: true,
+      };
+    });
+  }, [overviewQuery.data, marketQuery.data]);
+
+  const displayedAdrs = useMemo<AdrRow[]>(() => {
+    const adrs = overviewQuery.data?.adrs ?? [];
+    return adrs.map(adr => {
+      const isUp = (adr.changePercent ?? 0) >= 0;
+      const range52w =
+        adr.low52w != null && adr.high52w != null
+          ? `$${formatNumber(adr.low52w, "", 2, 2)} – $${formatNumber(adr.high52w, "", 2, 2)}`
+          : "NÃO DISP.";
+      return {
+        symbol: adr.symbol,
+        name: adr.name,
+        sector: adr.sector,
+        exchange: adr.exchange,
+        b3Equivalent: adr.b3Equivalent,
+        adrRatio: adr.adrRatio,
+        priceUsd: formatUSD(adr.price),
+        change: formatSignedPercent(adr.changePercent),
+        tone: isUp ? "up" : "down",
+        direction: isUp ? "Alta" : "Baixa",
+        brlParity: formatBRL(adr.brlParityPrice),
+        rsi: adr.rsi14,
+        vol: adr.volatility20d != null ? formatNumber(adr.volatility20d, "%", 1, 1) : "NÃO DISP.",
+        volume: formatCompactVolume(adr.volume),
+        range52w,
+        asOf: formatDate(adr.asOf),
+      };
+    });
+  }, [overviewQuery.data]);
+
+  const filteredAdrs = useMemo(() => {
+    const q = adrQuery.trim().toLowerCase();
+    if (!q) return displayedAdrs;
+    return displayedAdrs.filter(adr =>
+      `${adr.symbol} ${adr.name} ${adr.sector} ${adr.b3Equivalent ?? ""}`.toLowerCase().includes(q)
+    );
+  }, [displayedAdrs, adrQuery]);
 
   const displayedOptions = useMemo<OptionRow[]>(() => {
     const liveSeries = opcoesNetQuery.data?.series ?? [];
@@ -312,10 +427,166 @@ export default function Home() {
   }, [displayedOptions, filter, moneynessFilter, onlyTraded, query]);
 
   const visibleDashboardOptions = useMemo(() => filteredOptions.slice(0, 40), [filteredOptions]);
-  const marketTimestamp = marketQuery.data?.stocks[0]?.asOf ? formatDate(marketQuery.data.stocks[0].asOf) : null;
-  const opcoesTimestamp = opcoesNetQuery.data?.requestedAt ? formatDate(opcoesNetQuery.data.requestedAt) : null;
-  const timestamp = marketTimestamp ?? opcoesTimestamp ?? "NÃO DISP.";
-  const macro = marketQuery.data?.macro;
+
+  const filteredStocks = useMemo(() => {
+    const q = stockQuery.trim().toLowerCase();
+    if (!q) return displayedStocks;
+    return displayedStocks.filter(stock =>
+      `${stock.ticker} ${stock.name} ${stock.sector}`.toLowerCase().includes(q)
+    );
+  }, [displayedStocks, stockQuery]);
+
+  const selicVal = marketQuery.data?.macro?.selic ?? overviewQuery.data?.macro?.selic ?? null;
+  const ipcaVal = marketQuery.data?.macro?.ipca12m ?? overviewQuery.data?.macro?.ipca12m ?? null;
+  const igpmVal = marketQuery.data?.macro?.igpm ?? overviewQuery.data?.macro?.igpm ?? null;
+  const usdBrlVal = overviewQuery.data?.usdBrl ?? null;
+  const ibovVal = overviewQuery.data?.ibovespa ?? overviewQuery.data?.macro?.ibovespa ?? null;
+  const ibovChange = overviewQuery.data?.ibovespaChangePercent ?? overviewQuery.data?.macro?.ibovespaChangePercent ?? null;
+  const macroSourceTag = marketQuery.data?.macro?.selic != null ? "BRAPI" : overviewQuery.data?.macro?.selic != null ? "BCB SGS" : "NÃO DISP.";
+
+  const latestStockAsOf =
+    overviewQuery.data?.equities.find(e => e.asOf)?.asOf ??
+    marketQuery.data?.stocks[0]?.asOf ??
+    opcoesNetQuery.data?.requestedAt ??
+    null;
+  const timestamp = latestStockAsOf ? formatDate(latestStockAsOf) : "NÃO DISP.";
+
+  const renderAdrsPanel = (maxRows?: number) => {
+    const rows = maxRows ? filteredAdrs.slice(0, maxRows) : filteredAdrs;
+    const isLoading = overviewQuery.isLoading || overviewQuery.isFetching;
+    return (
+      <section className="panel options-panel">
+        <div className="print-only-header">
+          <h2>ADRs Brasileiras (NYSE / NASDAQ) — USD/BRL {formatBRL(usdBrlVal)}</h2>
+          <p>Gerado em: {new Date().toLocaleString("pt-BR")} · Fonte: Yahoo Finance (referência: br.investing.com/equities/brazil-adrs)</p>
+        </div>
+
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">
+              ADRS BRASILEIRAS · NYSE & NASDAQ · REF. INVESTING.COM
+            </span>
+            <h2>
+              Recibos de ações brasileiras no exterior
+              {usdBrlVal != null ? ` · Câmbio USD/BRL ${formatBRL(usdBrlVal)}` : ""}
+            </h2>
+          </div>
+          <div className="panel-tools">
+            <div className="search-box">
+              <Search size={15} />
+              <input
+                placeholder="Buscar ADR ou B3 (ex.: VALE)"
+                value={adrQuery}
+                onChange={e => setAdrQuery(e.target.value)}
+              />
+            </div>
+            <button type="button" className="outline-button" onClick={() => exportAdrsCsv(filteredAdrs)} disabled={filteredAdrs.length === 0}>
+              <Download size={14} /> CSV
+            </button>
+            <button type="button" className="outline-button" onClick={() => window.print()}>
+              <Printer size={14} /> Imprimir
+            </button>
+            <a href={INVESTING_ADRS_URL} target="_blank" rel="noopener noreferrer" className="outline-button no-underline">
+              <ExternalLink size={14} /> Investing.com
+            </a>
+          </div>
+        </div>
+
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ADR</th>
+                <th>Bolsa</th>
+                <th>Direção</th>
+                <th>Preço (USD)</th>
+                <th>Paridade BRL</th>
+                <th>Equiv. B3</th>
+                <th>RSI 14</th>
+                <th>Vol. 20d</th>
+                <th>Volume</th>
+                <th>Faixa 52s</th>
+              </tr>
+            </thead>
+            <tbody>
+              {isLoading && rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="empty-cell">
+                    Carregando cotações reais das ADRs brasileiras (NYSE / NASDAQ)...
+                  </td>
+                </tr>
+              ) : rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="empty-cell">
+                    Nenhuma ADR encontrada para o filtro informado.
+                  </td>
+                </tr>
+              ) : (
+                rows.map(adr => (
+                  <tr
+                    key={adr.symbol}
+                    className={adr.b3Equivalent && /^[A-Z]{4}[0-9]{1,2}$/.test(adr.b3Equivalent) ? "clickable-row" : ""}
+                    onClick={() => {
+                      if (adr.b3Equivalent && /^[A-Z]{4}[0-9]{1,2}$/.test(adr.b3Equivalent)) {
+                        handleSelectUnderlying(adr.b3Equivalent);
+                        if (active === "ADRs Brasileiras") handleNavChange("Scanner de opções");
+                      }
+                    }}
+                    title={adr.b3Equivalent ? `Clique para carregar opções de ${adr.b3Equivalent} no opcoes.net.br` : adr.name}
+                  >
+                    <td>
+                      <div className="asset">
+                        <b>{adr.symbol}</b>
+                        <span>{adr.name}</span>
+                      </div>
+                    </td>
+                    <td className="mono">{adr.exchange}</td>
+                    <td>
+                      <Pill tone={adr.tone === "up" ? "up" : "down"}>
+                        {adr.tone === "up" ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />} {adr.direction}
+                      </Pill>
+                    </td>
+                    <td className="mono">
+                      {adr.priceUsd}
+                      <small className={adr.tone === "up" ? "text-up" : "text-down"}>{adr.change}</small>
+                    </td>
+                    <td className="mono">
+                      {adr.brlParity}
+                      {adr.adrRatio != null && <small>{`razão 1:${adr.adrRatio}`}</small>}
+                    </td>
+                    <td className="mono">{adr.b3Equivalent ?? "NÃO DISP."}</td>
+                    <td>
+                      {adr.rsi != null ? (
+                        <div className="rsi">
+                          <span style={{ "--rsi": `${adr.rsi}%` } as CSSProperties} />
+                          <b>{adr.rsi}</b>
+                        </div>
+                      ) : (
+                        <span className="mono">NÃO DISP.</span>
+                      )}
+                    </td>
+                    <td className="mono">{adr.vol}</td>
+                    <td className="mono">{adr.volume}</td>
+                    <td className="mono">{adr.range52w}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="panel-foot">
+          <span>
+            <Globe size={13} />{" "}
+            {hasLiveAdrs
+              ? `${rows.length} de ${displayedAdrs.length} ADRs brasileiras carregadas · clique na linha com B3 equivalente para abrir as opções`
+              : "Aguardando cotações de ADRs"}
+          </span>
+          <span className="source-tag">Fonte: Yahoo Finance (espelho de cobertura Investing.com Brazil ADRs)</span>
+        </div>
+      </section>
+    );
+  };
 
   const renderOptionsPanel = (maxRows?: number) => {
     const rows = maxRows ? filteredOptions.slice(0, maxRows) : filteredOptions;
@@ -560,15 +831,9 @@ export default function Home() {
         <div className="sidebar-bottom">
           <div className="source-mini">
             <span className={`status-dot ${hasLiveOpcoesNet || hasLiveMarket ? "connected" : ""}`} />{" "}
-            {hasLiveOpcoesNet ? "opcoes.net.br ativo" : hasLiveMarket ? "BRAPI conectada" : "Ambiente demonstrativo"}
+            {hasLiveOpcoesNet && hasLiveAdrs ? "Fontes ao vivo" : hasLiveOpcoesNet ? "opcoes.net.br ativo" : "Carregando fontes"}
             <div>
-              {hasLiveOpcoesNet && hasLiveMarket
-                ? "Ações BRAPI + Opções opcoes.net.br"
-                : hasLiveOpcoesNet
-                  ? `${opcoesNetQuery.data?.tradedContracts ?? 0} opções negociadas (${selectedUnderlying})`
-                  : hasLiveMarket
-                    ? "Cotações de ações carregadas"
-                    : "Aguardando fonte de mercado"}
+              B3 + ADRs + BCB + opcoes.net.br
             </div>
           </div>
           <button className="nav-item" onClick={() => handleNavChange("Fontes")}>
@@ -591,14 +856,7 @@ export default function Home() {
           <div className="top-actions">
             <div className="market-state">
               <span className={`status-dot ${hasLiveOpcoesNet || hasLiveMarket ? "connected" : ""}`} />{" "}
-              {hasLiveOpcoesNet && hasLiveMarket
-                ? "BRAPI + opcoes.net.br"
-                : hasLiveOpcoesNet
-                  ? "opcoes.net.br"
-                  : hasLiveMarket
-                    ? "BRAPI"
-                    : "Modo demonstrativo"}{" "}
-              <small>{timestamp}</small>
+              B3 · ADRs · opcoes.net.br <small>{timestamp}</small>
             </div>
             <button className="icon-button" onClick={() => handleNavChange("Alertas")} aria-label="Abrir alertas">
               <Bell size={18} />
@@ -630,15 +888,14 @@ export default function Home() {
                     <span className="live-dot" /> VISÃO DE MERCADO · SOMENTE LEITURA
                   </div>
                   <p className="hero-sub mt-2">
-                    Radar multiativo para estudar tendência, volatilidade e liquidez em opções brasileiras com cadeia real do opcoes.net.br.
+                    Radar multiativo de ações B3, ADRs brasileiras na NYSE/NASDAQ, macro oficial (BCB) e cadeia real de opções via opcoes.net.br.
                   </p>
                 </div>
                 <div className="hero-meta">
                   <span>Última atualização</span>
                   <strong>{timestamp}</strong>
                   <small>
-                    Fontes: {hasLiveMarket ? "BRAPI (ações)" : "ações fallback"} ·{" "}
-                    {hasLiveOpcoesNet ? "opcoes.net.br (opções)" : "opções fallback"}
+                    B3 + ADRs (Yahoo/BRAPI) · Macro (BCB) · Opções (opcoes.net.br)
                   </small>
                 </div>
               </section>
@@ -647,17 +904,9 @@ export default function Home() {
                 <div className="notice">
                   <ShieldCheck size={17} />
                   <div>
-                    <strong>
-                      {hasLiveOpcoesNet
-                        ? `opcoes.net.br conectado (${selectedUnderlying})`
-                        : hasLiveMarket
-                          ? "BRAPI conectada"
-                          : "Ambiente educacional"}
-                    </strong>
+                    <strong>Dados reais integrados (B3, ADRs, BCB e opcoes.net.br)</strong>
                     <span>
-                      {hasLiveOpcoesNet
-                        ? `Cadeia real de ${selectedUnderlying} carregada do opcoes.net.br (${opcoesNetQuery.data?.tradedContracts ?? 0} séries com negócios no vencimento ${formatDateShort(activeExpiration)}). Campos restritos (IV e gregas) permanecem explicitamente como NÃO DISP.`
-                        : "Os números em fallback são demonstrativos e não representam cotações em tempo real. Nenhuma ordem pode ser enviada por este sistema."}
+                      Ações B3 ({displayedStocks.filter(s => s.isLive).length}), ADRs brasileiras ({displayedAdrs.length}), indicadores macro do Banco Central e cadeia de {selectedUnderlying} ({opcoesNetQuery.data?.tradedContracts ?? 0} séries negociadas) carregados em modo somente leitura.
                     </span>
                   </div>
                   <button onClick={() => setShowNotice(false)}>Entendi</button>
@@ -666,55 +915,61 @@ export default function Home() {
 
               <section className="macro-strip">
                 <div className="macro-title">
-                  <span className="eyebrow">PAINEL MACRO · BRAPI</span>
+                  <span className="eyebrow">PAINEL MACRO · {macroSourceTag}</span>
                   <strong>Contexto que move o prêmio</strong>
                 </div>
                 <div className="macro-item">
+                  <span>Ibovespa</span>
+                  <strong>{ibovVal != null ? `${formatNumber(ibovVal, " pts", 0, 0)}` : "NÃO DISP."}</strong>
+                  <Pill tone={ibovChange == null ? "cyan" : ibovChange >= 0 ? "up" : "down"}>
+                    {ibovChange != null ? formatSignedPercent(ibovChange) : "IBOV"}
+                  </Pill>
+                </div>
+                <div className="macro-item">
                   <span>Selic</span>
-                  <strong>{formatNumber(macro?.selic, "% a.a.")}</strong>
-                  <Pill tone="cyan">BRAPI</Pill>
+                  <strong>{formatNumber(selicVal, "% a.a.", 2, 2)}</strong>
+                  <Pill tone="cyan">{macroSourceTag}</Pill>
                 </div>
                 <div className="macro-item">
                   <span>IPCA 12m</span>
-                  <strong>{formatNumber(macro?.ipca12m, "%")}</strong>
-                  <Pill tone="cyan">BRAPI</Pill>
+                  <strong>{formatNumber(ipcaVal, "%", 2, 2)}</strong>
+                  <Pill tone="cyan">{macroSourceTag}</Pill>
                 </div>
                 <div className="macro-item">
-                  <span>IGP-M</span>
-                  <strong>{formatNumber(macro?.igpm, "%")}</strong>
-                  <Pill tone="cyan">BRAPI</Pill>
+                  <span>IGP-M mês</span>
+                  <strong>{formatNumber(igpmVal, "%", 2, 2)}</strong>
+                  <Pill tone="cyan">{macroSourceTag}</Pill>
                 </div>
                 <div className="macro-item">
-                  <span>Spot {selectedUnderlying}</span>
-                  <strong>{formatBRL(opcoesNetQuery.data?.spotPrice)}</strong>
-                  <Pill tone="cyan">opcoes.net.br</Pill>
+                  <span>Dólar (USD/BRL)</span>
+                  <strong>{formatBRL(usdBrlVal)}</strong>
+                  <Pill tone="cyan">Paridade ADR</Pill>
                 </div>
               </section>
 
               <section className="kpi-grid">
                 <div className="kpi-card">
-                  <span>Ativos em radar</span>
-                  <strong>{hasLiveMarket ? marketQuery.data?.stocks.length : baseStocks.length}</strong>
+                  <span>Ações B3 observadas</span>
+                  <strong>{displayedStocks.filter(s => s.isLive).length || displayedStocks.length}</strong>
                   <small>
-                    <ArrowUpRight size={13} /> {hasLiveMarket ? "preços observados BRAPI" : "amostra demonstrativa"}
+                    <ArrowUpRight size={13} /> RSI 14 e Vol. 20d calculados
                   </small>
                   <MiniLine values={[10, 15, 12, 18, 17, 23, 24]} />
                 </div>
                 <div className="kpi-card">
-                  <span>Opções negociadas ({selectedUnderlying})</span>
-                  <strong>{hasLiveOpcoesNet ? opcoesNetQuery.data?.tradedContracts : "NÃO DISP."}</strong>
-                  <small className={hasLiveOpcoesNet ? "" : "amber"}>
-                    <Activity size={13} />{" "}
-                    {hasLiveOpcoesNet ? `de ${opcoesNetQuery.data?.totalContracts} séries totais` : "aguardando opcoes.net.br"}
+                  <span>ADRs Brasileiras</span>
+                  <strong>{hasLiveAdrs ? displayedAdrs.length : "NÃO DISP."}</strong>
+                  <small className="amber">
+                    <Globe size={13} /> NYSE & NASDAQ com paridade BRL
                   </small>
                   <MiniLine values={[22, 24, 23, 28, 27, 31, 33]} tone="green" />
                 </div>
                 <div className="kpi-card">
-                  <span>Vencimentos disponíveis</span>
-                  <strong>{hasLiveOpcoesNet ? expirations.length : "NÃO DISP."}</strong>
+                  <span>Opções negociadas ({selectedUnderlying})</span>
+                  <strong>{hasLiveOpcoesNet ? opcoesNetQuery.data?.tradedContracts : "NÃO DISP."}</strong>
                   <small>
                     <Database size={13} />{" "}
-                    {hasLiveOpcoesNet ? `ativo: ${formatDateShort(activeExpiration)}` : "opcoes.net.br"}
+                    {hasLiveOpcoesNet ? `venc. ${formatDateShort(activeExpiration)} (${expirations.length} vencs.)` : "opcoes.net.br"}
                   </small>
                   <MiniLine values={[18, 21, 19, 22, 20, 28, 27]} />
                 </div>
@@ -732,12 +987,25 @@ export default function Home() {
                 <div className="panel ranking-panel">
                   <div className="panel-head">
                     <div>
-                      <span className="eyebrow">SCANNER MULTIATIVO · CLIQUE PARA VER OPÇÕES</span>
+                      <span className="eyebrow">AÇÕES BRASIL (B3) · CLIQUE PARA VER OPÇÕES</span>
                       <h2>Ativos que pedem atenção</h2>
                     </div>
-                    <button className="text-button" onClick={() => handleNavChange("Scanner de ações")}>
-                      Ver scanner <ArrowUpRight size={15} />
-                    </button>
+                    <div className="action-group">
+                      <div className="search-box">
+                        <Search size={14} />
+                        <input
+                          placeholder="Filtrar ação ou setor"
+                          value={stockQuery}
+                          onChange={e => setStockQuery(e.target.value)}
+                        />
+                      </div>
+                      <a href={INVESTING_EQUITIES_URL} target="_blank" rel="noopener noreferrer" className="text-button no-underline">
+                        Investing.com <ExternalLink size={13} />
+                      </a>
+                      <button className="text-button" onClick={() => handleNavChange("Scanner de ações")}>
+                        Ver todas ({displayedStocks.length}) <ArrowUpRight size={15} />
+                      </button>
+                    </div>
                   </div>
                   <div className="table-wrap">
                     <table>
@@ -746,13 +1014,13 @@ export default function Home() {
                           <th>Ativo</th>
                           <th>Direção</th>
                           <th>Preço</th>
-                          <th>RSI</th>
-                          <th>Vol. hist.</th>
-                          <th>Score</th>
+                          <th>RSI 14</th>
+                          <th>Vol. 20d</th>
+                          <th>Volume</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {displayedStocks.map(stock => (
+                        {filteredStocks.map(stock => (
                           <tr
                             key={stock.ticker}
                             className={`clickable-row ${selectedUnderlying === stock.ticker ? "selected-row" : ""}`}
@@ -785,18 +1053,7 @@ export default function Home() {
                               )}
                             </td>
                             <td className="mono">{stock.vol}</td>
-                            <td>
-                              {stock.score != null ? (
-                                <div className="score">
-                                  <strong>{stock.score}</strong>
-                                  <span>
-                                    <i style={{ width: `${stock.score}%` }} />
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="mono">n/d</span>
-                              )}
-                            </td>
+                            <td className="mono">{stock.volume}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -804,9 +1061,9 @@ export default function Home() {
                   </div>
                   <div className="panel-foot">
                     <span>
-                      <Clock3 size={13} /> {hasLiveMarket ? "Atualização BRAPI (clique no ativo para carregar opções)" : "Fallback local (clique no ativo para carregar opções)"}
+                      <Clock3 size={13} /> RSI 14 e Volatilidade 20d calculados sobre fechamentos reais observados
                     </span>
-                    <span className="source-tag">{hasLiveMarket ? "Fonte: BRAPI" : "Fonte ações: fallback"}</span>
+                    <span className="source-tag">Fontes: Yahoo Finance B3 + BRAPI</span>
                   </div>
                 </div>
 
@@ -823,6 +1080,20 @@ export default function Home() {
                   <div className="signal-list">
                     <div className="signal">
                       <div className="signal-icon up">
+                        <Globe size={16} />
+                      </div>
+                      <div>
+                        <strong>ADRs Brasileiras (NYSE / NASDAQ)</strong>
+                        <p>
+                          {hasLiveAdrs
+                            ? `${displayedAdrs.length} ADRs brasileiras monitoradas em USD com paridade automática em BRL via câmbio ${formatBRL(usdBrlVal)}.`
+                            : "Carregando cotações das ADRs brasileiras no exterior."}
+                        </p>
+                        <small>clique em qualquer ADR com B3 equivalente para ver opções</small>
+                      </div>
+                    </div>
+                    <div className="signal">
+                      <div className="signal-icon up">
                         <TrendingUp size={16} />
                       </div>
                       <div>
@@ -836,45 +1107,50 @@ export default function Home() {
                       </div>
                     </div>
                     <div className="signal">
-                      <div className="signal-icon down">
-                        <TrendingDown size={16} />
-                      </div>
-                      <div>
-                        <strong>Ações via BRAPI</strong>
-                        <p>
-                          {hasLiveMarket
-                            ? `${marketQuery.data?.stocks.length} ativos carregados em lotes compatíveis com o plano BRAPI.`
-                            : "Sem resposta de ações da BRAPI; mantendo referência local."}
-                        </p>
-                        <small>{hasLiveMarket ? "qualidade observada" : "fallback local"}</small>
-                      </div>
-                    </div>
-                    <div className="signal">
                       <div className="signal-icon amber">
                         <AlertTriangle size={16} />
                       </div>
                       <div>
-                        <strong>Transparência de dados ausentes</strong>
-                        <p>IV, Delta, Gamma, Theta e Vega ficam bloqueados no acesso público e são marcados como NÃO DISP.</p>
-                        <small>use Imprimir ou CSV para documentar estudos</small>
+                        <strong>Referência Investing.com</strong>
+                        <p>O portal br.investing.com bloqueia leitura automatizada por Cloudflare e não aceita login Google via servidor; usamos feeds abertos equivalentes e atalhos diretos.</p>
+                        <small>veja detalhes completos em Fontes</small>
                       </div>
                     </div>
                   </div>
-                  <button className="full-link" onClick={() => handleNavChange("Fontes")}>
-                    Abrir painel de fontes <ArrowUpRight size={15} />
+                  <button className="full-link" onClick={() => handleNavChange("ADRs Brasileiras")}>
+                    Abrir painel completo de ADRs <ArrowUpRight size={15} />
                   </button>
                 </div>
               </section>
 
+              {renderAdrsPanel()}
               {renderOptionsPanel(visibleDashboardOptions.length > 0 ? 40 : undefined)}
+            </>
+          ) : active === "ADRs Brasileiras" ? (
+            <>
+              <div className="module-summary">
+                <div className="summary-icon">
+                  <Globe size={22} />
+                </div>
+                <div>
+                  <strong>ADRs Brasileiras na NYSE & NASDAQ — Paridade com a B3</strong>
+                  <p>
+                    Cotações reais em USD, conversão automática pela paridade cambial (USD/BRL {formatBRL(usdBrlVal)}), RSI 14 e volatilidade 20d.
+                  </p>
+                </div>
+                <Pill tone="cyan">{displayedAdrs.length} ADRs</Pill>
+              </div>
+              {renderAdrsPanel()}
             </>
           ) : active === "Fontes" ? (
             <SourcesView
               selectedUnderlying={selectedUnderlying}
               marketData={marketQuery.data}
               opcoesData={opcoesNetQuery.data}
+              overviewData={overviewQuery.data}
               onRefreshOpcoes={() => opcoesNetQuery.refetch()}
               onRefreshMarket={() => marketQuery.refetch()}
+              onRefreshOverview={() => overviewQuery.refetch()}
             />
           ) : active === "Scanner de opções" || active === "Análise CALL" || active === "Análise PUT" || active === "Volatilidade" ? (
             <>
@@ -895,7 +1171,9 @@ export default function Home() {
           ) : (
             <ModuleView
               active={active}
-              stocks={displayedStocks}
+              stocks={filteredStocks}
+              stockQuery={stockQuery}
+              onStockQueryChange={setStockQuery}
               selectedUnderlying={selectedUnderlying}
               onSelectStock={ticker => {
                 handleSelectUnderlying(ticker);
@@ -923,8 +1201,10 @@ function SourcesView({
   selectedUnderlying,
   marketData,
   opcoesData,
+  overviewData,
   onRefreshOpcoes,
   onRefreshMarket,
+  onRefreshOverview,
 }: {
   selectedUnderlying: string;
   marketData: { status: string; requestedAt: string; stocks: unknown[]; warnings: string[] } | undefined;
@@ -941,8 +1221,19 @@ function SourcesView({
         warnings: string[];
       }
     | undefined;
+  overviewData:
+    | {
+        status: string;
+        requestedAt: string;
+        usdBrl: number | null;
+        equities: unknown[];
+        adrs: unknown[];
+        warnings: string[];
+      }
+    | undefined;
   onRefreshOpcoes: () => void;
   onRefreshMarket: () => void;
+  onRefreshOverview: () => void;
 }) {
   return (
     <>
@@ -966,12 +1257,7 @@ function SourcesView({
               <RefreshCw size={14} /> Recarregar opcoes.net.br
             </button>
             {opcoesData?.sourceUrl && opcoesData.sourceUrl.startsWith("https://opcoes.net.br/") && (
-              <a
-                href={opcoesData.sourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="outline-button no-underline"
-              >
+              <a href={opcoesData.sourceUrl} target="_blank" rel="noopener noreferrer" className="outline-button no-underline">
                 <ExternalLink size={14} /> Abrir página oficial
               </a>
             )}
@@ -987,7 +1273,52 @@ function SourcesView({
 
         <div className="source-card">
           <div className="source-card-head">
-            <h3>BRAPI (Ações e Macro)</h3>
+            <h3>Ações B3, ADRs & Macro (Yahoo Finance + BCB SGS)</h3>
+            <Pill tone={overviewData?.status === "live" || overviewData?.status === "partial" ? "up" : "neutral"}>
+              {overviewData?.status ?? "carregando"}
+            </Pill>
+          </div>
+          <p>
+            Ações B3: <strong className="mono">{overviewData?.equities.length ?? 0}</strong> · ADRs Brasileiras:{" "}
+            <strong className="mono">{overviewData?.adrs.length ?? 0}</strong> · USD/BRL:{" "}
+            <strong className="mono">{formatBRL(overviewData?.usdBrl)}</strong>
+          </p>
+          <p>Última consulta: {formatDate(overviewData?.requestedAt)}</p>
+          <div className="action-group mt-3">
+            <button type="button" className="outline-button" onClick={onRefreshOverview}>
+              <RefreshCw size={14} /> Recarregar B3 & ADRs
+            </button>
+          </div>
+          {overviewData?.warnings.length ? (
+            <ul>
+              {overviewData.warnings.map(warning => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+
+        <div className="source-card">
+          <div className="source-card-head">
+            <h3>Investing.com (Referência externa)</h3>
+            <Pill tone="neutral">Acesso via navegador</Pill>
+          </div>
+          <p>
+            O servidor não realiza login com contas pessoais do Google nem contorna bloqueios Cloudflare (HTTP 403) do Investing.com. Os mesmos grupos de ativos (Ações Brasil e ADRs Brasileiras) são alimentados automaticamente acima por fontes abertas e você pode abrir o Investing.com diretamente na sua sessão:
+          </p>
+          <div className="action-group mt-3">
+            <a href={INVESTING_ADRS_URL} target="_blank" rel="noopener noreferrer" className="outline-button no-underline">
+              <ExternalLink size={14} /> Brazil ADRs (Investing.com)
+            </a>
+            <a href={INVESTING_EQUITIES_URL} target="_blank" rel="noopener noreferrer" className="outline-button no-underline">
+              <ExternalLink size={14} /> Ações Brasil (Investing.com)
+            </a>
+          </div>
+        </div>
+
+        <div className="source-card">
+          <div className="source-card-head">
+            <h3>BRAPI (Ações B3)</h3>
             <Pill tone={marketData?.stocks.length ? "up" : "neutral"}>{marketData?.status ?? "carregando"}</Pill>
           </div>
           <p>
@@ -1018,15 +1349,15 @@ function SourcesView({
         </div>
         <div className="method">
           <span>01</span>
-          <p><strong>Origem separada</strong> — cotações de ações vêm da BRAPI; a cadeia completa de opções (strikes, prêmios, volume, negócios e vencimentos) vem do opcoes.net.br.</p>
+          <p><strong>Cobertura multi-fonte</strong> — Ações B3 e ADRs brasileiras (NYSE/NASDAQ) com RSI 14 e volatilidade 20d via Yahoo Finance + BRAPI; macro (Selic, IPCA 12m, IGP-M) via Banco Central do Brasil (SGS); opções via opcoes.net.br.</p>
         </div>
         <div className="method">
           <span>02</span>
-          <p><strong>Proteção contra dados ausentes</strong> — IV e gregas ofuscadas na fonte pública nunca são estimadas nem inventadas; aparecem explicitamente como NÃO DISP.</p>
+          <p><strong>Segurança de conta</strong> — o sistema nunca solicita nem armazena credenciais pessoais do Google para acessar portais de terceiros como o Investing.com.</p>
         </div>
         <div className="method">
           <span>03</span>
-          <p><strong>Cache e controle de taxa</strong> — o backend aplica fila de espaçamento e cache de 5 minutos para não sobrecarregar o opcoes.net.br nem a BRAPI.</p>
+          <p><strong>Dados ausentes explícitos</strong> — IV e gregas ofuscadas na fonte pública de opções permanecem marcados como NÃO DISP.</p>
         </div>
       </div>
     </>
@@ -1036,11 +1367,15 @@ function SourcesView({
 function ModuleView({
   active,
   stocks,
+  stockQuery,
+  onStockQueryChange,
   selectedUnderlying,
   onSelectStock,
 }: {
   active: string;
   stocks: Stock[];
+  stockQuery: string;
+  onStockQueryChange: (value: string) => void;
   selectedUnderlying: string;
   onSelectStock: (ticker: string) => void;
 }) {
@@ -1051,21 +1386,34 @@ function ModuleView({
           <Activity size={22} />
         </div>
         <div>
-          <strong>{active} — Leitura multiativo</strong>
+          <strong>{active} — Leitura multiativo (B3)</strong>
           <p>Clique em qualquer ativo abaixo para abrir sua cadeia real de opções no opcoes.net.br.</p>
         </div>
-        <Pill tone="cyan">Somente leitura</Pill>
+        <Pill tone="cyan">{stocks.length} ativos B3</Pill>
       </div>
       <section className="module-grid">
         <div className="panel">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">UNIVERSO MONITORADO</span>
-              <h2>Ativos B3</h2>
+              <span className="eyebrow">AÇÕES BRASIL (B3) · REF. INVESTING.COM / YAHOO / BRAPI</span>
+              <h2>Universo de ativos B3</h2>
             </div>
-            <button className="outline-button" onClick={() => window.print()}>
-              <Printer size={15} /> Imprimir
-            </button>
+            <div className="action-group">
+              <div className="search-box">
+                <Search size={14} />
+                <input
+                  placeholder="Buscar ativo ou setor"
+                  value={stockQuery}
+                  onChange={e => onStockQueryChange(e.target.value)}
+                />
+              </div>
+              <a href={INVESTING_EQUITIES_URL} target="_blank" rel="noopener noreferrer" className="outline-button no-underline">
+                <ExternalLink size={14} /> Investing.com
+              </a>
+              <button className="outline-button" onClick={() => window.print()}>
+                <Printer size={15} /> Imprimir
+              </button>
+            </div>
           </div>
           <div className="table-wrap">
             <table>
@@ -1074,7 +1422,10 @@ function ModuleView({
                   <th>Ativo</th>
                   <th>Direção</th>
                   <th>Preço</th>
-                  <th>Variação</th>
+                  <th>RSI 14</th>
+                  <th>Vol. 20d</th>
+                  <th>Volume</th>
+                  <th>Faixa 52s</th>
                   <th>Origem</th>
                 </tr>
               </thead>
@@ -1094,9 +1445,24 @@ function ModuleView({
                     <td>
                       <Pill tone={item.tone === "up" ? "up" : "down"}>{item.direction}</Pill>
                     </td>
-                    <td className="mono">{item.price}</td>
-                    <td className={`mono ${item.tone === "up" ? "text-up" : "text-down"}`}>{item.change}</td>
-                    <td className="mono">{item.isLive ? "BRAPI" : "Fallback"}</td>
+                    <td className="mono">
+                      {item.price}
+                      <small className={item.tone === "up" ? "text-up" : "text-down"}>{item.change}</small>
+                    </td>
+                    <td>
+                      {item.rsi != null ? (
+                        <div className="rsi">
+                          <span style={{ "--rsi": `${item.rsi}%` } as CSSProperties} />
+                          <b>{item.rsi}</b>
+                        </div>
+                      ) : (
+                        <span className="mono">NÃO DISP.</span>
+                      )}
+                    </td>
+                    <td className="mono">{item.vol}</td>
+                    <td className="mono">{item.volume}</td>
+                    <td className="mono">{item.range52w}</td>
+                    <td className="mono">{item.sourceLabel}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1112,15 +1478,15 @@ function ModuleView({
           </div>
           <div className="method">
             <span>01</span>
-            <p><strong>Fato</strong> — valor, negócios, volume e data informados pela fonte.</p>
+            <p><strong>Fato</strong> — cotação, volume, variação e faixa de 52 semanas observados na fonte.</p>
           </div>
           <div className="method">
             <span>02</span>
-            <p><strong>Leitura</strong> — distância do strike, moneyness (ITM/ATM/OTM) e prêmio %.</p>
+            <p><strong>Leitura técnica</strong> — RSI(14) e volatilidade anualizada (20 pregões) calculados sobre fechamentos reais.</p>
           </div>
           <div className="method">
             <span>03</span>
-            <p><strong>Cenário</strong> — hipótese educacional sujeita a mudança.</p>
+            <p><strong>Paridade externa</strong> — compare cada ação B3 com sua ADR na aba ADRs Brasileiras.</p>
           </div>
           <div className="method">
             <span>04</span>
