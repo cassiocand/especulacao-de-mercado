@@ -1,4 +1,4 @@
-# B3 Intel — arquitetura e design
+# Especulação de Mercado — arquitetura e design
 
 ## Produto
 
@@ -49,13 +49,13 @@ Filtros atualizam a tabela sem navegação. Cartões elevam 2px no hover. Entrad
 
 ### Marca
 
-B3 Intel é um radar de cenários para quem quer estudar opções brasileiras com rastreabilidade. Personalidade: criteriosa, direta, didática.
+Especulação de Mercado é um radar de cenários para quem quer estudar opções brasileiras com rastreabilidade. Personalidade: criteriosa, direta, didática.
 
 Voz: “O dado vem antes da tese.” / “Sem liquidez, não há oportunidade classificável.”
 
 ### Logotipo
 
-Monograma `BI` dentro de um círculo incompleto, atravessado por uma linha horizontal que lembra strike e eixo de preço.
+Monograma `EM` dentro de um círculo incompleto, atravessado por uma linha horizontal que lembra strike e eixo de preço.
 
 ### Cor proprietária
 

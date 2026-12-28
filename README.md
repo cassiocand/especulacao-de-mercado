@@ -1,4 +1,4 @@
-# B3 Intel — Análise Educacional de Opções
+# Especulação de Mercado — Análise Educacional de Opções
 
 React / Express / tRPC / Drizzle starter, adapted from the Sandbox web-db-user template.
 

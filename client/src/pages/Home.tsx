@@ -89,7 +89,7 @@ export default function Home() {
 
   return <div className="app-shell">
     <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
-      <div className="brand"><div className="brand-mark">BI</div><div><strong>B3 Intel</strong><span>RESEARCH DESK</span></div><button className="sidebar-close" onClick={() => setSidebarOpen(false)}><X size={17} /></button></div>
+      <div className="brand"><div className="brand-mark">EM</div><div><strong>Especulação de Mercado</strong><span>RESEARCH DESK</span></div><button className="sidebar-close" onClick={() => setSidebarOpen(false)}><X size={17} /></button></div>
       <div className="workspace-label">NAVEGAÇÃO</div>
       <nav>{nav.map(([label, Icon]) => <button key={label} className={active === label ? "nav-item active" : "nav-item"} onClick={() => { setActive(label); setSidebarOpen(false); }}><Icon size={17} /><span>{label}</span>{label === "Alertas" && <em>3</em>}</button>)}</nav>
       <div className="sidebar-bottom"><div className="source-mini"><span className={`status-dot ${hasLiveMarket ? "connected" : ""}`} /> {hasLiveMarket ? "BRAPI conectada" : "Ambiente demonstrativo"}<div>{hasLiveMarket ? "Cotações carregadas" : "Aguardando fonte de mercado"}</div></div><button className="nav-item"><SlidersHorizontal size={17} /><span>Configurações</span></button></div>

@@ -1,4 +1,4 @@
-# Requisitos — B3 Intel
+# Requisitos — Especulação de Mercado
 
 ## Objetivo
 
