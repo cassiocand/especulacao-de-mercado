@@ -6,6 +6,7 @@ import { z } from "zod";
 import { getMarketSnapshot, getOptionSnapshot } from "./brapi";
 import { getOpcoesNetSnapshot } from "./opcoesNet";
 import { getEquitiesOverview } from "./equitiesFeed";
+import { runQualityAudit } from "./qualityAudit";
 
 export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
@@ -37,6 +38,15 @@ export const appRouter = router({
       )
       .query(({ input }) => getOpcoesNetSnapshot(input.underlying, input.expirationDate)),
     equitiesOverview: publicProcedure.query(() => getEquitiesOverview()),
+    qualityAudit: publicProcedure
+      .input(
+        z
+          .object({
+            underlying: z.string().trim().regex(/^[A-Za-z]{4}[0-9]{1,2}$/, "Ticker B3 inválido").optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => runQualityAudit(input?.underlying ?? "VALE3")),
   }),
 
   // TODO: add feature routers here, e.g.

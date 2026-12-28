@@ -95,17 +95,20 @@ describe("equities & ADRs feed", () => {
     expect(overview.macro.igpm).toBe(1.24);
 
     const equitySymbols = overview.equities.map(e => e.symbol);
-    for (const ticker of ["AXIA3", "EQTL3", "CPLE3", "ENEV3", "EGIE3", "ENGI11", "SBSP3"]) {
+    for (const ticker of ["EMBJ3", "AXIA3", "EQTL3", "CPLE3", "ENEV3", "EGIE3", "ENGI11", "SBSP3"]) {
       expect(equitySymbols).toContain(ticker);
     }
 
     const valeAdr = overview.adrs.find(a => a.symbol === "VALE");
     const pbrAdr = overview.adrs.find(a => a.symbol === "PBR-A");
+    const embjAdr = overview.adrs.find(a => a.symbol === "EMBJ");
     const elpcAdr = overview.adrs.find(a => a.symbol === "ELPC");
     const axiaAdr = overview.adrs.find(a => a.symbol === "AXIA");
     const sbsAdr = overview.adrs.find(a => a.symbol === "SBS");
     expect(valeAdr?.brlParityPrice).toBe(55); // $10 * 5.5 / 1
     expect(pbrAdr?.brlParityPrice).toBe(27.5); // $10 * 5.5 / 2
+    expect(embjAdr?.b3Equivalent).toBe("EMBJ3");
+    expect(embjAdr?.brlParityPrice).toBe(55); // $10 * 5.5 / 1
     expect(elpcAdr?.brlParityPrice).toBe(13.75); // $10 * 5.5 / 4
     expect(axiaAdr?.b3Equivalent).toBe("AXIA3");
     expect(sbsAdr?.b3Equivalent).toBe("SBSP3");
