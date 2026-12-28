@@ -29,7 +29,7 @@ export type MarketOption = {
 };
 
 export type MarketSnapshot = {
-  status: "live" | "partial";
+  status: "live" | "partial" | "unavailable";
   provider: "brapi";
   requestedAt: string;
   stocks: MarketStock[];
@@ -39,7 +39,7 @@ export type MarketSnapshot = {
 };
 
 export type OptionSnapshot = {
-  status: "live" | "partial";
+  status: "live" | "partial" | "unavailable";
   provider: "brapi";
   requestedAt: string;
   underlying: string;
@@ -109,54 +109,126 @@ type MacroResponse = {
 type ExpirationResponse = { expirations?: string[] };
 type ChainResponse = { date?: string; expirationDate?: string; series?: Array<Record<string, unknown>> };
 
+const MARKET_CACHE_TTL_MS = 2 * 60_000;
+const BRAPI_BATCH_SIZE = 2;
+const BRAPI_BATCH_DELAY_MS = 1_150;
+
+const marketCache = new Map<string, { expiresAt: number; data: MarketSnapshot }>();
+const marketInFlight = new Map<string, Promise<MarketSnapshot>>();
+
+export function clearBrapiCache() {
+  marketCache.clear();
+  marketInFlight.clear();
+}
+
 export async function getMarketSnapshot(symbols: string[]): Promise<MarketSnapshot> {
   const requestedAt = new Date().toISOString();
-  const warnings: string[] = [];
   const normalizedSymbols = [...new Set(symbols.map(symbol => symbol.trim().toUpperCase()).filter(Boolean))].slice(0, 20);
   if (normalizedSymbols.length === 0) throw new Error("SYMBOLS_REQUIRED");
 
-  const [quotes, macro] = await Promise.allSettled([
-    brapiFetch<QuoteResponse>("/stocks/quote", { symbols: normalizedSymbols.join(",") }),
-    brapiFetch<MacroResponse>("/macro", { symbols: "selic,ipca12m,igpm", limit: "1" }),
-  ]);
-
-  const stocks: MarketStock[] = [];
-  if (quotes.status === "fulfilled") {
-    for (const result of quotes.value.results ?? []) {
-      const data = result.data ?? {};
-      const symbol = result.symbol ?? "";
-      if (!symbol) continue;
-      stocks.push({
-        symbol,
-        name: data.shortName ?? symbol,
-        price: isNumber(data.regularMarketPrice) ? data.regularMarketPrice : null,
-        changePercent: isNumber(data.regularMarketChangePercent) ? data.regularMarketChangePercent : null,
-        volume: isNumber(data.regularMarketVolume) ? data.regularMarketVolume : null,
-        asOf: typeof data.regularMarketTime === "string" ? data.regularMarketTime : null,
-        source: "brapi",
-        quality: data.regularMarketPrice != null && data.regularMarketTime ? "observed" : "partial",
-      });
-    }
-  } else {
-    warnings.push(`Cotações: ${errorMessage(quotes.reason)}`);
+  if (!getApiKey()) {
+    return {
+      status: "unavailable",
+      provider: "brapi",
+      requestedAt,
+      stocks: [],
+      macro: {},
+      macroAsOf: {},
+      warnings: ["Chave BRAPI não configurada; exibindo fallback demonstrativo local"],
+    };
   }
 
-  const macroValues: Record<string, number | null> = {};
-  const macroAsOf: Record<string, string | null> = {};
-  if (macro.status === "fulfilled") {
-    for (const item of macro.value.results ?? []) {
-      const slug = item.series?.slug;
-      const observation = item.observations?.[0];
-      if (!slug) continue;
-      macroValues[slug] = isNumber(observation?.value) ? observation.value : null;
-      macroAsOf[slug] = observation?.date ?? null;
-    }
-  } else {
-    warnings.push(`Macro: ${errorMessage(macro.reason)}`);
+  const cacheKey = normalizedSymbols.join(",");
+  const cached = marketCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
 
-  if (stocks.length === 0) throw new Error(warnings.join(" | ") || "BRAPI_NO_QUOTES");
-  return { status: warnings.length ? "partial" : "live", provider: "brapi", requestedAt, stocks, macro: macroValues, macroAsOf, warnings };
+  const existingFlight = marketInFlight.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  const task = (async (): Promise<MarketSnapshot> => {
+    const warnings: string[] = [];
+    const stocks: MarketStock[] = [];
+    const quoteErrors = new Set<string>();
+
+    // Chunk requests to respect BRAPI per-request symbol limits and rate limits
+    for (let i = 0; i < normalizedSymbols.length; i += BRAPI_BATCH_SIZE) {
+      if (i > 0) {
+        await new Promise(resolve => setTimeout(resolve, BRAPI_BATCH_DELAY_MS));
+      }
+      const chunk = normalizedSymbols.slice(i, i + BRAPI_BATCH_SIZE);
+      try {
+        const response = await brapiFetch<QuoteResponse>("/stocks/quote", { symbols: chunk.join(",") });
+        for (const result of response.results ?? []) {
+          const data = result.data ?? {};
+          const symbol = result.symbol ?? "";
+          if (!symbol) continue;
+          stocks.push({
+            symbol,
+            name: data.shortName ?? symbol,
+            price: isNumber(data.regularMarketPrice) ? data.regularMarketPrice : null,
+            changePercent: isNumber(data.regularMarketChangePercent) ? data.regularMarketChangePercent : null,
+            volume: isNumber(data.regularMarketVolume) ? data.regularMarketVolume : null,
+            asOf: typeof data.regularMarketTime === "string" ? data.regularMarketTime : null,
+            source: "brapi",
+            quality: data.regularMarketPrice != null && data.regularMarketTime ? "observed" : "partial",
+          });
+        }
+      } catch (error) {
+        quoteErrors.add(`Cotações: ${errorMessage(error)}`);
+      }
+    }
+
+    for (const err of quoteErrors) warnings.push(err);
+
+    const macroValues: Record<string, number | null> = {};
+    const macroAsOf: Record<string, string | null> = {};
+    try {
+      const macroResponse = await brapiFetch<MacroResponse>("/macro", { symbols: "selic,ipca12m,igpm", limit: "1" });
+      for (const item of macroResponse.results ?? []) {
+        const slug = item.series?.slug;
+        const observation = item.observations?.[0];
+        if (!slug) continue;
+        macroValues[slug] = isNumber(observation?.value) ? observation.value : null;
+        macroAsOf[slug] = observation?.date ?? null;
+      }
+    } catch (error) {
+      warnings.push(`Macro: ${errorMessage(error)}`);
+    }
+
+    if (stocks.length === 0) {
+      return {
+        status: "unavailable",
+        provider: "brapi",
+        requestedAt,
+        stocks: [],
+        macro: macroValues,
+        macroAsOf,
+        warnings: warnings.length ? warnings : ["Nenhuma cotação retornada pela BRAPI"],
+      };
+    }
+
+    const snapshot: MarketSnapshot = {
+      status: warnings.length ? "partial" : "live",
+      provider: "brapi",
+      requestedAt,
+      stocks,
+      macro: macroValues,
+      macroAsOf,
+      warnings,
+    };
+
+    marketCache.set(cacheKey, { expiresAt: Date.now() + MARKET_CACHE_TTL_MS, data: snapshot });
+    return snapshot;
+  })();
+
+  marketInFlight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    marketInFlight.delete(cacheKey);
+  }
 }
 
 export async function getOptionSnapshot(underlying: string): Promise<OptionSnapshot> {
@@ -164,6 +236,18 @@ export async function getOptionSnapshot(underlying: string): Promise<OptionSnaps
   if (!normalized) throw new Error("UNDERLYING_REQUIRED");
   const requestedAt = new Date().toISOString();
   const warnings: string[] = [];
+
+  if (!getApiKey()) {
+    return {
+      status: "unavailable",
+      provider: "brapi",
+      requestedAt,
+      underlying: normalized,
+      expirationDate: null,
+      series: [],
+      warnings: ["Chave BRAPI não configurada; exibindo fallback demonstrativo local"],
+    };
+  }
 
   let expirations: string[] = [];
   try {

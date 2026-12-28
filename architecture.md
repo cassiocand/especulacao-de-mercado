@@ -51,7 +51,7 @@ Filtros atualizam a tabela sem navegação. Cartões elevam 2px no hover. Entrad
 
 Especulação de Mercado é um radar de cenários para quem quer estudar opções brasileiras com rastreabilidade. Personalidade: criteriosa, direta, didática.
 
-Voz: “O dado vem antes da tese.” / “Sem liquidez, não há oportunidade classificável.”
+Voz: “Sem liquidez, não há oportunidade classificável.”
 
 ### Logotipo
 

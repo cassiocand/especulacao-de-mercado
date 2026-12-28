@@ -4,6 +4,7 @@ import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { z } from "zod";
 import { getMarketSnapshot, getOptionSnapshot } from "./brapi";
+import { getOpcoesNetSnapshot } from "./opcoesNet";
 
 export const appRouter = router({
     // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
@@ -26,6 +27,14 @@ export const appRouter = router({
     options: publicProcedure
       .input(z.object({ underlying: z.string().min(1).max(12) }))
       .query(({ input }) => getOptionSnapshot(input.underlying)),
+    opcoesNet: publicProcedure
+      .input(
+        z.object({
+          underlying: z.string().trim().regex(/^[A-Za-z]{4}[0-9]{1,2}$/, "Ticker B3 inválido"),
+          expirationDate: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Data inválida").optional(),
+        })
+      )
+      .query(({ input }) => getOpcoesNetSnapshot(input.underlying, input.expirationDate)),
   }),
 
   // TODO: add feature routers here, e.g.
