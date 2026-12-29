@@ -10,4 +10,13 @@ export const ENV = {
   get forgeApiUrl() { return process.env.MANUS_API_URL ?? ""; },
   get forgeApiKey() { return process.env.MANUS_API_KEY ?? ""; },
   get brapiApiKey() { return process.env.BRAPI_API_KEY ?? ""; },
+  get paperTradingOnly() { return process.env.PAPER_TRADING_ONLY !== "false"; },
+  get paperTradingInitialCapital() {
+    const parsed = Number(process.env.PAPER_TRADING_INITIAL_CAPITAL ?? "100000");
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 100_000;
+  },
+  get paperTradingMaxExposurePct() {
+    const parsed = Number(process.env.PAPER_TRADING_MAX_EXPOSURE_PCT ?? "35");
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= 100 ? parsed : 35;
+  },
 };

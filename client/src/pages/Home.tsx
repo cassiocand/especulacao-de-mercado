@@ -1,10 +1,12 @@
 import { type CSSProperties, type FormEvent, useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import {
-  Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, BookOpen, CheckCircle2,
+  Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, BookOpen, Briefcase, CheckCircle2,
   ClipboardCheck, Database, Download, ExternalLink, Gauge, Globe, Layers3, Menu, Printer,
   RefreshCw, Search, ShieldCheck, TrendingDown, TrendingUp, X,
 } from "lucide-react";
+import { OptionsPaperSimulator } from "@/components/OptionsPaperSimulator";
+import { ConnectionStatusBadge, OfflineIndicator, PWAInstallButton } from "@/components/PWAControls";
 
 const baseStocks = [
   { ticker: "VALE3", name: "Vale ON", sector: "Mineração" },
@@ -32,10 +34,11 @@ type ModuleId =
   | "Análise PUT"
   | "Volatilidade"
   | "Ranking"
+  | "Simulação de Operações"
   | "Auditoria & Fontes";
 
 const EIGHT_MODULES: ReadonlyArray<{
-  id: Exclude<ModuleId, "Auditoria & Fontes">;
+  id: Exclude<ModuleId, "Auditoria & Fontes" | "Simulação de Operações">;
   label: string;
   subtitle: string;
   Icon: typeof Gauge;
@@ -1688,6 +1691,19 @@ export default function Home() {
           ))}
         </nav>
 
+        <div className="workspace-label">PAPER TRADING · B3</div>
+        <nav>
+          <button
+            type="button"
+            className={active === "Simulação de Operações" ? "nav-item active" : "nav-item"}
+            onClick={() => handleNavChange("Simulação de Operações")}
+          >
+            <Briefcase size={17} />
+            <span>Simulação de Operações</span>
+            <span className="module-badge">SIM</span>
+          </button>
+        </nav>
+
         <div className="sidebar-bottom">
           <div className="source-mini">
             <span className={`status-dot ${hasLiveOpcoesNet || hasLiveMarket ? "connected" : ""}`} />{" "}
@@ -1710,8 +1726,9 @@ export default function Home() {
       </aside>
 
       <main className="main-area">
+        <OfflineIndicator />
         <header className="topbar">
-          <button type="button" className="mobile-menu" onClick={() => setSidebarOpen(true)}>
+          <button type="button" className="mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Abrir menu">
             <Menu size={20} />
           </button>
           <div className="breadcrumb">
@@ -1720,10 +1737,21 @@ export default function Home() {
             <strong>{active}</strong>
           </div>
           <div className="top-actions">
+            <ConnectionStatusBadge />
             <div className="market-state">
               <span className={`status-dot ${hasLiveOpcoesNet || hasLiveMarket ? "connected" : ""}`} />{" "}
               B3 · ADRs · opcoes.net.br <small>{timestamp}</small>
             </div>
+            <PWAInstallButton />
+            {active !== "Simulação de Operações" && (
+              <button
+                type="button"
+                className="outline-button"
+                onClick={() => handleNavChange("Simulação de Operações")}
+              >
+                <Briefcase size={14} /> Simulador B3
+              </button>
+            )}
             <button
               type="button"
               className="outline-button"
@@ -1739,13 +1767,19 @@ export default function Home() {
             <div className="section-heading">
               <div>
                 <div className="eyebrow">
-                  {activeModuleMeta ? `MÓDULO DE PESQUISA · SOMENTE LEITURA` : "AUDITORIA DE INTEGRAÇÕES · PONTO 6"}
+                  {active === "Simulação de Operações"
+                    ? "SIMULADOR DE OPERAÇÕES EM OPÇÕES B3 · PAPER TRADING EDUCACIONAL"
+                    : activeModuleMeta
+                      ? `MÓDULO DE PESQUISA · SOMENTE LEITURA`
+                      : "AUDITORIA DE INTEGRAÇÕES · PONTO 6"}
                 </div>
-                <h1>{active}</h1>
+                <h1>{active === "Simulação de Operações" ? "Simulador de Operações em Opções B3" : active}</h1>
                 <p>
-                  {activeModuleMeta
-                    ? activeModuleMeta.subtitle
-                    : "Diagnóstico real das fontes integradas, timestamps efetivos, autorizações e dependência de dados fixos."}
+                  {active === "Simulação de Operações"
+                    ? "Paper trading educacional com cotações reais/atrasadas, gregas Black-Scholes-Merton, custos B3, gestão de risco e auditoria completa. Nenhuma ordem é enviada à corretora."
+                    : activeModuleMeta
+                      ? activeModuleMeta.subtitle
+                      : "Diagnóstico real das fontes integradas, timestamps efetivos, autorizações e dependência de dados fixos."}
                 </p>
               </div>
               {active !== "Auditoria & Fontes" && (
@@ -2099,6 +2133,7 @@ export default function Home() {
           {active === "Análise PUT" && renderCallOrPutStudy("PUT")}
           {active === "Volatilidade" && renderVolatilityModule()}
           {active === "Ranking" && renderRankingModule()}
+          {active === "Simulação de Operações" && <OptionsPaperSimulator />}
           {active === "Auditoria & Fontes" && renderQualityAuditModule()}
         </div>
 

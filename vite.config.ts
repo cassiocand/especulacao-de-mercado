@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import fs from "node:fs";
 import path from "node:path";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
+import { VitePWA } from "vite-plugin-pwa";
 import { publicPlatformScript } from "./server/_core/publicConfig.ts";
 
 // =============================================================================
@@ -168,7 +169,86 @@ function vitePluginPublicPlatformConfig(): Plugin {
   };
 }
 
-const plugins = [vitePluginPublicPlatformConfig(), react(), tailwindcss(), jsxLocPlugin(), vitePluginManusDebugCollector()];
+const pwaPlugin = VitePWA({
+  registerType: "autoUpdate",
+  includeAssets: [
+    "icon.svg",
+    "apple-touch-icon.png",
+    "pwa-192x192.png",
+    "pwa-512x512.png",
+    "pwa-maskable-512x512.png",
+    "offline.html",
+  ],
+  manifest: {
+    id: "/",
+    name: "Especulação de Mercado — Opções B3",
+    short_name: "EspecB3",
+    description:
+      "Plataforma educacional de pesquisa de ações, ADRs e simulador paper trading de opções da B3.",
+    theme_color: "#07131f",
+    background_color: "#07131f",
+    display: "standalone",
+    orientation: "portrait",
+    start_url: "/",
+    scope: "/",
+    lang: "pt-BR",
+    icons: [
+      {
+        src: "/pwa-192x192.png",
+        sizes: "192x192",
+        type: "image/png",
+        purpose: "any",
+      },
+      {
+        src: "/pwa-512x512.png",
+        sizes: "512x512",
+        type: "image/png",
+        purpose: "any",
+      },
+      {
+        src: "/pwa-maskable-512x512.png",
+        sizes: "512x512",
+        type: "image/png",
+        purpose: "maskable",
+      },
+    ],
+  },
+  workbox: {
+    globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
+    navigateFallback: "/offline.html",
+    navigateFallbackDenylist: [/^\/api\//],
+    runtimeCaching: [
+      {
+        urlPattern: /^\/api\/(options|market|paper-trading|data-quality|alerts)/i,
+        handler: "NetworkFirst",
+        options: {
+          cacheName: "api-market-cache",
+          networkTimeoutSeconds: 6,
+          expiration: {
+            maxEntries: 50,
+            maxAgeSeconds: 60 * 30,
+          },
+          cacheableResponse: {
+            statuses: [0, 200],
+          },
+        },
+      },
+    ],
+  },
+  devOptions: {
+    enabled: true,
+    type: "module",
+  },
+});
+
+const plugins = [
+  vitePluginPublicPlatformConfig(),
+  react(),
+  tailwindcss(),
+  jsxLocPlugin(),
+  pwaPlugin,
+  vitePluginManusDebugCollector(),
+];
 
 export default defineConfig({
   plugins,
