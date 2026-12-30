@@ -1,7 +1,7 @@
 import { trpc } from "@/lib/trpc";
 import { COOKIE_NAME, UNAUTHED_ERR_MSG } from '@shared/const';
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { httpBatchLink, TRPCClientError } from "@trpc/client";
+import { httpLink, TRPCClientError } from "@trpc/client";
 import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import { registerSW } from "virtual:pwa-register";
@@ -10,10 +10,33 @@ import { loginError, startLogin } from "./const";
 import "./index.css";
 
 if (typeof window !== "undefined" && "serviceWorker" in navigator) {
-  registerSW({ immediate: true });
+  if (import.meta.env.PROD) {
+    registerSW({ immediate: true });
+  } else {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then(regs => Promise.all(regs.map(r => r.unregister())))
+      .catch(() => {});
+  }
 }
 
-const queryClient = new QueryClient();
+const isTransientNetworkError = (error: unknown): boolean => {
+  if (error instanceof TRPCClientError) {
+    const msg = error.message.toLowerCase();
+    return msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed");
+  }
+  return error instanceof TypeError;
+};
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      refetchOnWindowFocus: false,
+      retry: (failureCount, error) => failureCount < 2 && isTransientNetworkError(error),
+      retryDelay: attempt => Math.min(1000 * 2 ** attempt, 4000),
+    },
+  },
+});
 
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
@@ -43,9 +66,37 @@ queryClient.getMutationCache().subscribe(event => {
   }
 });
 
+async function fetchWithTransientRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const maxAttempts = 3;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await globalThis.fetch(input, {
+        ...(init ?? {}),
+        credentials: "include",
+      });
+      if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < maxAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      const aborted = init?.signal?.aborted || (error instanceof DOMException && error.name === "AbortError");
+      if (aborted || attempt >= maxAttempts - 1) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
+    }
+  }
+
+  throw lastError;
+}
+
 const trpcClient = trpc.createClient({
   links: [
-    httpBatchLink({
+    httpLink({
       url: "/api/trpc",
       transformer: superjson,
       headers() {
@@ -69,10 +120,7 @@ const trpcClient = trpc.createClient({
         return {};
       },
       fetch(input, init) {
-        return globalThis.fetch(input, {
-          ...(init ?? {}),
-          credentials: "include",
-        });
+        return fetchWithTransientRetry(input, init);
       },
     }),
   ],

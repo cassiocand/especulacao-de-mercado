@@ -236,8 +236,7 @@ const pwaPlugin = VitePWA({
     ],
   },
   devOptions: {
-    enabled: true,
-    type: "module",
+    enabled: false,
   },
 });
 

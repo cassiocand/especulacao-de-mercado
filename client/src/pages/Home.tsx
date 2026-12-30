@@ -307,22 +307,24 @@ export default function Home() {
 
   const marketQuery = trpc.market.snapshot.useQuery(
     { symbols: baseStocks.map(stock => stock.ticker) },
-    { retry: false, staleTime: 120_000 }
+    { retry: 2, retryDelay: 1200, refetchOnWindowFocus: false, staleTime: 120_000 }
   );
 
   const overviewQuery = trpc.market.equitiesOverview.useQuery(undefined, {
-    retry: false,
+    retry: 2,
+    retryDelay: 1200,
+    refetchOnWindowFocus: false,
     staleTime: 180_000,
   });
 
   const opcoesNetQuery = trpc.market.opcoesNet.useQuery(
     { underlying: selectedUnderlying, expirationDate: selectedExpiration || undefined },
-    { retry: false, staleTime: 300_000 }
+    { retry: 2, retryDelay: 1200, refetchOnWindowFocus: false, staleTime: 300_000 }
   );
 
   const auditQuery = trpc.market.qualityAudit.useQuery(
     { underlying: selectedUnderlying },
-    { retry: false, staleTime: 180_000 }
+    { retry: 2, retryDelay: 1200, refetchOnWindowFocus: false, staleTime: 180_000 }
   );
 
   const hasLiveOverview = Boolean(overviewQuery.data?.equities.some(e => e.price != null));
