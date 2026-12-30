@@ -215,7 +215,10 @@ const pwaPlugin = VitePWA({
   },
   workbox: {
     globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
-    navigateFallback: "/offline.html",
+    cleanupOutdatedCaches: true,
+    skipWaiting: true,
+    clientsClaim: true,
+    navigateFallback: "/index.html",
     navigateFallbackDenylist: [/^\/api\//],
     runtimeCaching: [
       {

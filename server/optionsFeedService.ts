@@ -2,11 +2,14 @@ import {
   computeBlackScholesMerton,
   computeDaysToExpiration,
   computeSpreadMetrics,
-  LIQUIDITY_NOT_PROFIT_NOTE,
   type DataStatus,
+  type FavorableOptionSuggestion,
+  LIQUIDITY_NOT_PROFIT_NOTE,
   type NormalizedOptionQuote,
+  rankMostFavorableOptions,
   resolveNow,
   roundTo,
+  scoreOptionFavorability,
   scoreOptionLiquidity,
   sortMostTradedOptions,
 } from "@shared/optionsSimulator";
@@ -20,6 +23,12 @@ export const DEFAULT_MOST_TRADED_UNDERLYINGS = [
   "ITUB4",
   "BBAS3",
   "B3SA3",
+  "WEGE3",
+  "PRIO3",
+  "ABEV3",
+  "EQTL3",
+  "SBSP3",
+  "EMBJ3",
 ] as const;
 
 const UNDERLYING_PREFIX_MAP: Record<string, string> = {
@@ -85,6 +94,9 @@ export type MostTradedResult = {
   fetchedAt: string;
   underlyingsQueried: string[];
   options: NormalizedOptionQuote[];
+  topFavorable?: FavorableOptionSuggestion[];
+  bestCall?: FavorableOptionSuggestion | null;
+  bestPut?: FavorableOptionSuggestion | null;
   totalAvailable: number;
   sourceSummary: string;
   dataStatus: DataStatus;
@@ -278,7 +290,7 @@ export function normalizeOpcoesNetSnapshot(params: {
           ? roundTo(((item.strike - resolvedSpot) / resolvedSpot) * 100, 2)
           : null;
 
-    return {
+    const baseQuote: NormalizedOptionQuote = {
       symbol: item.symbol,
       underlyingSymbol: item.underlying,
       optionType,
@@ -318,6 +330,14 @@ export function normalizeOpcoesNetSnapshot(params: {
       opportunityNote: LIQUIDITY_NOT_PROFIT_NOTE,
       sector,
     };
+
+    const fav = scoreOptionFavorability(baseQuote);
+    baseQuote.opportunityScore = fav.eligible ? fav.score : null;
+    baseQuote.opportunityNote = fav.eligible
+      ? `Score favorabilidade ${fav.score}/100 (${fav.tier}) · ${LIQUIDITY_NOT_PROFIT_NOTE}`
+      : `${fav.disqualificationReasons[0] ?? "Inelegível"} · ${LIQUIDITY_NOT_PROFIT_NOTE}`;
+
+    return baseQuote;
   });
 
   const sorted = sortMostTradedOptions(options);
@@ -477,11 +497,11 @@ export async function getMostTradedOptions(params?: {
   const underlyings = (params?.underlyings?.length ? params.underlyings : [...DEFAULT_MOST_TRADED_UNDERLYINGS])
     .map(s => s.trim().toUpperCase())
     .filter(s => /^[A-Z]{4}[0-9]{1,2}$/.test(s))
-    .slice(0, 8);
+    .slice(0, 14);
 
   const key = underlyings.join(",");
   const refNow = resolveNow(params?.now);
-  const limit = params?.limit ?? 120;
+  const limit = params?.limit ?? 150;
 
   if (!params?.forceRefresh && retainedMostTraded && retainedMostTraded.key === key && retainedMostTraded.expiresAt > Date.now()) {
     return {
@@ -499,21 +519,32 @@ export async function getMostTradedOptions(params?: {
     const combined: NormalizedOptionQuote[] = [];
     const warnings: string[] = [];
 
-    // Fetch sequentially to respect upstream pacing and avoid rate-limit spikes
-    for (const underlying of underlyings) {
-      const chain = await getNormalizedOptionChain(underlying, undefined, {
-        forceRefresh: params?.forceRefresh,
-        now: refNow,
-      });
-      // Keep traded options first, or up to top 30 per underlying
-      const traded = chain.options.filter(o => o.last != null && (o.tradesCount ?? 0) > 0);
-      combined.push(...(traded.length > 0 ? traded.slice(0, 35) : chain.options.slice(0, 10)));
-      if (chain.dataStatus === "INDISPONIVEL" && chain.warnings[0]) {
-        warnings.push(`${underlying}: ${chain.warnings[0]}`);
+    // Fetch in small concurrent batches of 4 to stay fast while respecting upstream pacing
+    const batchSize = 4;
+    for (let i = 0; i < underlyings.length; i += batchSize) {
+      const batch = underlyings.slice(i, i + batchSize);
+      const chains = await Promise.all(
+        batch.map(underlying =>
+          getNormalizedOptionChain(underlying, undefined, {
+            forceRefresh: params?.forceRefresh,
+            now: refNow,
+          })
+        )
+      );
+      for (const chain of chains) {
+        const traded = chain.options.filter(o => o.last != null && (o.tradesCount ?? 0) > 0);
+        combined.push(...(traded.length > 0 ? traded.slice(0, 30) : chain.options.slice(0, 8)));
+        if (chain.dataStatus === "INDISPONIVEL" && chain.warnings[0]) {
+          warnings.push(`${chain.underlying}: ${chain.warnings[0]}`);
+        }
       }
     }
 
     const sorted = sortMostTradedOptions(combined);
+    const topFavorable = rankMostFavorableOptions(sorted, { optionType: "ALL", limit: 8 });
+    const bestCall = rankMostFavorableOptions(sorted, { optionType: "CALL", limit: 1 })[0] ?? null;
+    const bestPut = rankMostFavorableOptions(sorted, { optionType: "PUT", limit: 1 })[0] ?? null;
+
     const dataStatus: DataStatus =
       sorted.length === 0
         ? "INDISPONIVEL"
@@ -527,6 +558,9 @@ export async function getMostTradedOptions(params?: {
       fetchedAt: refNow.toISOString(),
       underlyingsQueried: underlyings,
       options: sorted,
+      topFavorable,
+      bestCall,
+      bestPut,
       totalAvailable: sorted.length,
       sourceSummary: "opcoes.net.br (fechamento/atrasado) + Yahoo Finance (Spot/HV20d) + BCB SGS (Selic)",
       dataStatus,

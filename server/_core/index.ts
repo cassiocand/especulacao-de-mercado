@@ -32,6 +32,25 @@ async function startServer() {
   );
   // development mode uses Vite, production mode uses static files
   if (process.env.NODE_ENV === "development") {
+    const cleanupSwScript = `
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .then(() => self.registration.unregister())
+      .then(() => self.clients.matchAll({ type: "window" }))
+      .then((clients) => Promise.all(clients.map((client) => client.navigate(client.url))))
+  );
+});
+`;
+    app.get(["/dev-sw.js", "/sw.js"], (_req, res) => {
+      res
+        .set("Cache-Control", "no-store, no-cache, must-revalidate")
+        .set("Service-Worker-Allowed", "/")
+        .type("application/javascript")
+        .send(cleanupSwScript);
+    });
     await setupVite(app, server);
   } else {
     serveStatic(app);

@@ -1396,3 +1396,225 @@ export function computePortfolioRiskAndAlerts(params: {
     alerts,
   };
 }
+
+export const FAVORABILITY_DISCLAIMER =
+  "Sugestão baseada exclusivamente em critérios quantitativos transparentes (liquidez observada, Delta, DTE, IV vs HV20d e controle de Theta) independente do setor. Estudo educacional — NÃO constitui recomendação de investimento nem garantia de lucro.";
+
+export type FavorabilityBreakdown = {
+  liquidityPoints: number; // max 35
+  deltaEfficiencyPoints: number; // max 25
+  dteWindowPoints: number; // max 20
+  volatilityThetaPoints: number; // max 15
+  dataFreshnessPoints: number; // max 5
+  total: number; // 0-100
+};
+
+export type FavorabilityEvaluation = {
+  eligible: boolean;
+  disqualificationReasons: string[];
+  score: number;
+  tier: "Muito favorável" | "Favorável" | "Moderada" | "Desfavorável";
+  breakdown: FavorabilityBreakdown;
+  highlights: string[];
+  risks: string[];
+  disclaimer: string;
+};
+
+export type FavorableOptionSuggestion = {
+  rank: number;
+  option: NormalizedOptionQuote;
+  evaluation: FavorabilityEvaluation;
+};
+
+/**
+ * Transparent cross-sector quantitative favorability ranker.
+ * Uses ONLY observed market metrics + BSM-calculated Greeks — never invented data.
+ */
+export function scoreOptionFavorability(option: NormalizedOptionQuote): FavorabilityEvaluation {
+  const disqualificationReasons: string[] = [];
+  const highlights: string[] = [];
+  const risks: string[] = [];
+
+  if (option.last == null || !(option.last > 0)) {
+    disqualificationReasons.push("Sem último preço observado.");
+  }
+  if (option.dataStatus === "INDISPONIVEL") {
+    disqualificationReasons.push("Status da cotação INDISPONÍVEL.");
+  }
+  if (option.dte == null || option.dte < MIN_SAFE_DTE_DAYS) {
+    disqualificationReasons.push(`DTE abaixo do mínimo seguro (${option.dte ?? "N/D"}d < ${MIN_SAFE_DTE_DAYS}d).`);
+  }
+  if (option.financialVolumeStatus !== "OBSERVADA" || (option.financialVolume ?? 0) <= 0) {
+    disqualificationReasons.push("Sem volume financeiro observado.");
+  }
+  if (option.tradesCountStatus !== "OBSERVADA" || (option.tradesCount ?? 0) < 3) {
+    disqualificationReasons.push("Menos de 3 negócios observados.");
+  }
+
+  // 1. Observed liquidity (0-35 pts)
+  const liquidityPoints = Math.min(35, Math.round((option.liquidityScore / 100) * 35));
+  if (option.financialVolume != null && option.tradesCount != null) {
+    highlights.push(
+      `Liquidez observada (${option.sector || "B3"}): R$ ${Math.round(option.financialVolume).toLocaleString("pt-BR")} em ${option.tradesCount} negócios`
+    );
+  }
+
+  // 2. Directional efficiency via |Delta| & ATM proximity (0-25 pts)
+  let deltaEfficiencyPoints = 0;
+  const absDelta = option.greeks.delta != null ? Math.abs(option.greeks.delta) : null;
+  if (absDelta != null) {
+    if (absDelta >= 0.35 && absDelta <= 0.62) {
+      deltaEfficiencyPoints = 25;
+      highlights.push(`|Delta| ${absDelta.toFixed(2)} na faixa direcional eficiente (0,35–0,62)`);
+    } else if ((absDelta >= 0.25 && absDelta < 0.35) || (absDelta > 0.62 && absDelta <= 0.75)) {
+      deltaEfficiencyPoints = 17;
+      highlights.push(`|Delta| ${absDelta.toFixed(2)} em zona intermediária`);
+    } else if (absDelta >= 0.15 && absDelta <= 0.85) {
+      deltaEfficiencyPoints = 9;
+      risks.push(`|Delta| ${absDelta.toFixed(2)} mais distante do equilíbrio ATM`);
+    } else {
+      deltaEfficiencyPoints = 2;
+      risks.push(`|Delta| extremo (${absDelta.toFixed(2)}): alta chance de virar pó ou custo elevado`);
+    }
+  } else if (option.distancePercent != null) {
+    const absDist = Math.abs(option.distancePercent);
+    deltaEfficiencyPoints = absDist <= 4 ? 16 : absDist <= 10 ? 10 : 4;
+    risks.push("Delta BSM indisponível; pontuação baseada na distância ao strike.");
+  }
+
+  // 3. Healthy DTE window (0-20 pts)
+  let dteWindowPoints = 0;
+  if (option.dte != null) {
+    if (option.dte >= 15 && option.dte <= 45) {
+      dteWindowPoints = 20;
+      highlights.push(`DTE de ${option.dte} dias na janela equilibrada (15–45d)`);
+    } else if ((option.dte >= 10 && option.dte < 15) || (option.dte > 45 && option.dte <= 75)) {
+      dteWindowPoints = 14;
+      highlights.push(`DTE de ${option.dte} dias aceitável`);
+    } else if (option.dte >= MIN_SAFE_DTE_DAYS) {
+      dteWindowPoints = 8;
+      risks.push(`DTE de ${option.dte} dias fora da janela ideal (15–45d)`);
+    }
+  }
+
+  // 4. Volatility cost (IV vs HV20d) & daily Theta burn control (0-15 pts)
+  let volPoints = 0;
+  const iv = option.greeks.impliedVolatility;
+  const hv = option.greeks.historicalVolatility;
+  if (iv != null && hv != null && hv > 0) {
+    const ratio = iv / hv;
+    if (ratio <= 1.05) {
+      volPoints = 10;
+      highlights.push(`IV (${iv.toFixed(1)}%) competitiva frente à HV20d (${hv.toFixed(1)}%)`);
+    } else if (ratio <= 1.25) {
+      volPoints = 6;
+      highlights.push(`IV (${iv.toFixed(1)}%) moderada frente à HV20d (${hv.toFixed(1)}%)`);
+    } else {
+      volPoints = 2;
+      risks.push(`IV (${iv.toFixed(1)}%) cara frente à HV20d (${hv.toFixed(1)}%)`);
+    }
+  } else if (iv != null) {
+    volPoints = 5;
+  }
+
+  let thetaPoints = 0;
+  if (option.greeks.thetaCalendar != null && option.last != null && option.last > 0) {
+    const dailyBurnPct = (Math.abs(option.greeks.thetaCalendar) / option.last) * 100;
+    if (dailyBurnPct <= 1.5) {
+      thetaPoints = 5;
+      highlights.push(`Corrosão de Theta controlada (${dailyBurnPct.toFixed(2)}%/dia)`);
+    } else if (dailyBurnPct <= 3.0) {
+      thetaPoints = 3;
+    } else {
+      thetaPoints = 0;
+      risks.push(`Theta elevado (${dailyBurnPct.toFixed(2)}% do prêmio por dia)`);
+    }
+  }
+  const volatilityThetaPoints = volPoints + thetaPoints;
+
+  // 5. Data freshness & book visibility (0-5 pts)
+  let dataFreshnessPoints = 0;
+  if (!option.isStale) {
+    if (option.dataStatus === "REAL") dataFreshnessPoints = 5;
+    else if (option.dataStatus === "ATRASADO") dataFreshnessPoints = 4;
+    else if (option.dataStatus === "ESTIMADO") dataFreshnessPoints = 2;
+  } else {
+    risks.push("Cotação defasada (STALE).");
+  }
+
+  if (option.bid == null || option.ask == null) {
+    risks.push("Bid/Ask indisponível na fonte pública — referência pelo último negócio.");
+  } else if (option.bid === 0) {
+    risks.push("Bid igual a zero: risco severo de iliquidez na saída.");
+  } else if (option.spreadPercent != null && option.spreadPercent > MAX_RECOMMENDED_SPREAD_PCT) {
+    risks.push(`Spread elevado (${option.spreadPercent.toFixed(1)}%).`);
+  }
+
+  const rawTotal = Math.min(
+    100,
+    liquidityPoints + deltaEfficiencyPoints + dteWindowPoints + volatilityThetaPoints + dataFreshnessPoints
+  );
+  const eligible = disqualificationReasons.length === 0;
+  const total = eligible ? rawTotal : Math.min(35, rawTotal);
+
+  const tier: FavorabilityEvaluation["tier"] =
+    !eligible
+      ? "Desfavorável"
+      : total >= 75
+        ? "Muito favorável"
+        : total >= 58
+          ? "Favorável"
+          : total >= 42
+            ? "Moderada"
+            : "Desfavorável";
+
+  return {
+    eligible,
+    disqualificationReasons,
+    score: total,
+    tier,
+    breakdown: {
+      liquidityPoints,
+      deltaEfficiencyPoints,
+      dteWindowPoints,
+      volatilityThetaPoints,
+      dataFreshnessPoints,
+      total,
+    },
+    highlights,
+    risks,
+    disclaimer: FAVORABILITY_DISCLAIMER,
+  };
+}
+
+export function rankMostFavorableOptions(
+  options: NormalizedOptionQuote[],
+  params?: { optionType?: "ALL" | OptionType; limit?: number }
+): FavorableOptionSuggestion[] {
+  const typeFilter = params?.optionType ?? "ALL";
+  const limit = params?.limit ?? 10;
+
+  const scored = options
+    .filter(opt => (typeFilter === "ALL" ? true : opt.optionType === typeFilter))
+    .map(opt => ({
+      option: opt,
+      evaluation: scoreOptionFavorability(opt),
+    }))
+    .filter(item => item.evaluation.eligible)
+    .sort((a, b) => {
+      if (b.evaluation.score !== a.evaluation.score) {
+        return b.evaluation.score - a.evaluation.score;
+      }
+      if (b.option.liquidityScore !== a.option.liquidityScore) {
+        return b.option.liquidityScore - a.option.liquidityScore;
+      }
+      return (b.option.financialVolume ?? 0) - (a.option.financialVolume ?? 0);
+    });
+
+  return scored.slice(0, limit).map((item, idx) => ({
+    rank: idx + 1,
+    option: item.option,
+    evaluation: item.evaluation,
+  }));
+}
+

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Download,
+  Eye,
   FileClock,
   Flame,
   Gauge,
@@ -15,6 +16,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   XCircle,
 } from "lucide-react";
 import {
@@ -22,14 +24,17 @@ import {
   DEFAULT_BROKERAGE_FEE_BRL,
   DEFAULT_SLIPPAGE_PERCENT,
   evaluatePreTradeGuardrails,
-  LIQUIDITY_NOT_PROFIT_NOTE,
+  FAVORABILITY_DISCLAIMER,
   type EvaluatedPosition,
+  type FavorableOptionSuggestion,
+  LIQUIDITY_NOT_PROFIT_NOTE,
   type NormalizedOptionQuote,
   type OptionType,
   type PaperAuditLogEntry,
   type PaperOrderRecord,
   type PortfolioRiskSummary,
   type PriceSourceType,
+  rankMostFavorableOptions,
   RISK_NEUTRAL_DISCLAIMER,
   type TradeSide,
 } from "@shared/optionsSimulator";
@@ -71,6 +76,9 @@ type MostTradedResponse = {
   fetchedAt: string;
   underlyingsQueried: string[];
   options: NormalizedOptionQuote[];
+  topFavorable?: FavorableOptionSuggestion[];
+  bestCall?: FavorableOptionSuggestion | null;
+  bestPut?: FavorableOptionSuggestion | null;
   totalAvailable: number;
   sourceSummary: string;
   dataStatus: string;
@@ -248,7 +256,15 @@ function StatusLabel({ text, tone = "neutral" }: { text: string; tone?: "up" | "
   return <span className={`font-mono text-[11px] font-medium ${cls}`}>{text}</span>;
 }
 
-export function OptionsPaperSimulator() {
+export interface OptionsPaperSimulatorProps {
+  initialMonitorSeeds?: NormalizedOptionQuote[];
+  onConsumeInitialMonitorSeeds?: () => void;
+}
+
+export function OptionsPaperSimulator({
+  initialMonitorSeeds,
+  onConsumeInitialMonitorSeeds,
+}: OptionsPaperSimulatorProps = {}) {
   const [section, setSection] = useState<SimulatorSection>("Visão Geral");
   const [mostTraded, setMostTraded] = useState<MostTradedResponse | null>(null);
   const [positionsData, setPositionsData] = useState<PositionsResponse | null>(null);
@@ -268,6 +284,7 @@ export function OptionsPaperSimulator() {
   const [mtMinLiquidity, setMtMinLiquidity] = useState<number>(0);
   const [mtMaxDte, setMtMaxDte] = useState<string>("");
   const [mtSort, setMtSort] = useState<
+    | "opportunityScore"
     | "financialVolume"
     | "tradesCount"
     | "liquidityScore"
@@ -279,6 +296,18 @@ export function OptionsPaperSimulator() {
     | "delta"
     | "iv"
   >("financialVolume");
+
+  // Cross-sector favorable filter & Monitor-as-Buy (1 or multiple options) state
+  const [favTypeFilter, setFavTypeFilter] = useState<"ALL" | OptionType>("ALL");
+  const [selectedForMonitor, setSelectedForMonitor] = useState<Record<string, NormalizedOptionQuote>>({});
+  const [monitorPanelOpen, setMonitorPanelOpen] = useState(false);
+  const [monitorQty, setMonitorQty] = useState("100");
+  const [monitorStopPct, setMonitorStopPct] = useState("30");
+  const [monitorTargetPct, setMonitorTargetPct] = useState("50");
+  const [monitorSlippage, setMonitorSlippage] = useState(String(DEFAULT_SLIPPAGE_PERCENT));
+  const [monitorBrokerage, setMonitorBrokerage] = useState(String(DEFAULT_BROKERAGE_FEE_BRL));
+  const [monitorConfirmed, setMonitorConfirmed] = useState(false);
+  const [monitorBusy, setMonitorBusy] = useState(false);
 
   // Order simulation form state
   const [selectedQuote, setSelectedQuote] = useState<NormalizedOptionQuote | null>(null);
@@ -434,6 +463,8 @@ export function OptionsPaperSimulator() {
 
     return [...filtered].sort((a, b) => {
       switch (mtSort) {
+        case "opportunityScore":
+          return (b.opportunityScore ?? -1) - (a.opportunityScore ?? -1);
         case "financialVolume":
           return (b.financialVolume ?? -1) - (a.financialVolume ?? -1);
         case "tradesCount":
@@ -459,6 +490,126 @@ export function OptionsPaperSimulator() {
       }
     });
   }, [mostTraded, mtSearch, mtUnderlying, mtType, mtQuality, mtMinLiquidity, mtMaxDte, mtSort]);
+
+  const favorableSuggestions = useMemo(() => {
+    const list = mostTraded?.options ?? [];
+    if (list.length === 0) return [];
+    return rankMostFavorableOptions(list, { optionType: favTypeFilter, limit: 6 });
+  }, [mostTraded, favTypeFilter]);
+
+  const monitoredItemsList = useMemo(
+    () => Object.values(selectedForMonitor),
+    [selectedForMonitor]
+  );
+
+  const toggleSelectForMonitor = (opt: NormalizedOptionQuote) => {
+    setSelectedForMonitor(prev => {
+      const next = { ...prev };
+      if (next[opt.symbol]) {
+        delete next[opt.symbol];
+      } else {
+        next[opt.symbol] = opt;
+      }
+      return next;
+    });
+  };
+
+  const startMonitorSingleOption = (opt: NormalizedOptionQuote) => {
+    setSelectedForMonitor(prev => ({ ...prev, [opt.symbol]: opt }));
+    setMonitorConfirmed(false);
+    setMonitorPanelOpen(true);
+    setFeedbackBanner(null);
+  };
+
+  useEffect(() => {
+    if (!initialMonitorSeeds || initialMonitorSeeds.length === 0) return;
+    setSelectedForMonitor(prev => {
+      const next = { ...prev };
+      for (const seed of initialMonitorSeeds) {
+        next[seed.symbol] = seed;
+      }
+      return next;
+    });
+    setMonitorConfirmed(false);
+    setMonitorPanelOpen(true);
+    setFeedbackBanner(null);
+    onConsumeInitialMonitorSeeds?.();
+  }, [initialMonitorSeeds, onConsumeInitialMonitorSeeds]);
+
+  const handleConfirmMonitorAsBuy = async () => {
+    if (monitoredItemsList.length === 0) return;
+    setMonitorBusy(true);
+    setFeedbackBanner(null);
+    try {
+      const qty = Math.max(1, Math.floor(Number(monitorQty) || 100));
+      const stopPct = monitorStopPct.trim() ? Number(monitorStopPct.replace(",", ".")) : null;
+      const targetPct = monitorTargetPct.trim() ? Number(monitorTargetPct.replace(",", ".")) : null;
+      const slippage = Number(monitorSlippage.replace(",", ".")) || DEFAULT_SLIPPAGE_PERCENT;
+      const brokerage = Number(monitorBrokerage.replace(",", ".")) || DEFAULT_BROKERAGE_FEE_BRL;
+
+      const items = monitoredItemsList
+        .filter(o => o.strike != null && o.strike > 0 && o.expirationDate)
+        .map(o => ({
+          symbol: o.symbol,
+          underlyingSymbol: o.underlyingSymbol,
+          optionType: o.optionType,
+          strike: o.strike!,
+          expirationDate: o.expirationDate,
+          quantity: qty,
+          price: o.ask ?? o.last ?? o.mid ?? undefined,
+          priceSource: (o.ask != null ? "ASK" : o.last != null ? "LAST" : o.mid != null ? "MID" : "MANUAL") as PriceSourceType,
+          thesis: `Monitoramento ativo gravado como compra simulada (${o.sector ?? "B3"} · Score ${o.opportunityScore ?? "N/D"}/100)`,
+        }));
+
+      const response = await fetch("/api/paper-trading/monitor-buy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items,
+          defaultQuantity: qty,
+          brokerageFee: brokerage,
+          slippagePercent: slippage,
+          stopLossPct: stopPct && Number.isFinite(stopPct) && stopPct > 0 ? stopPct : null,
+          takeProfitPct: targetPct && Number.isFinite(targetPct) && targetPct > 0 ? targetPct : null,
+          simulationConfirmed: monitorConfirmed,
+          executionMode: "PAPER_TRADING",
+        }),
+      });
+      const body = (await response.json()) as {
+        message?: string;
+        disclaimer?: string;
+        registeredCount?: number;
+        skippedCount?: number;
+        registered?: Array<{ symbol: string; quantity: number; effectivePrice: number }>;
+      };
+
+      if (!response.ok) {
+        setFeedbackBanner({
+          type: "err",
+          text: body.message ?? "Não foi possível gravar o monitoramento como compra simulada.",
+        });
+        return;
+      }
+
+      const tickersSummary = (body.registered ?? []).map(r => `${r.symbol} (${r.quantity}x @ ${fmtBRL(r.effectivePrice)})`).join(", ");
+      setFeedbackBanner({
+        type: "ok",
+        text: `${body.registeredCount ?? 0} opção(ões) gravada(s) como COMPRA SIMULADA: ${tickersSummary}. ${body.skippedCount ? `(${body.skippedCount} ignorada(s) por falta de cotação). ` : ""}${body.disclaimer ?? ""}`,
+      });
+      setSelectedForMonitor({});
+      setMonitorConfirmed(false);
+      setMonitorPanelOpen(false);
+      await loadAllData(false);
+      setSection("Posições Abertas");
+    } catch (err) {
+      setFeedbackBanner({
+        type: "err",
+        text: err instanceof Error ? err.message : "Erro de rede ao gravar monitoramento.",
+      });
+    } finally {
+      setMonitorBusy(false);
+    }
+  };
 
   const underlyingsList = useMemo(() => {
     const set = new Set<string>(mostTraded?.underlyingsQueried ?? []);
@@ -705,11 +856,404 @@ export function OptionsPaperSimulator() {
         </div>
       )}
 
+      {/* Monitor-as-Real-Buy Confirmation Drawer / Panel (1 or multiple options) */}
+      {(monitorPanelOpen || monitoredItemsList.length > 0) && (
+        <section className="panel p-4 border border-teal-500/40 bg-[#08202c]">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <span className="eyebrow text-teal-300">
+                MONITORAMENTO EM MODO COMPRA REALISTA (PAPER TRADING)
+              </span>
+              <h3 className="text-sm font-semibold text-slate-100 mt-0.5">
+                {monitoredItemsList.length} opção(ões) pronta(s) para gravar como compra simulada e acompanhar P&amp;L ao vivo
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              {!monitorPanelOpen && (
+                <button
+                  type="button"
+                  className="sim-primary-btn"
+                  onClick={() => setMonitorPanelOpen(true)}
+                >
+                  <Eye size={14} /> Configurar &amp; Gravar ({monitoredItemsList.length})
+                </button>
+              )}
+              <button
+                type="button"
+                className="outline-button"
+                onClick={() => {
+                  setSelectedForMonitor({});
+                  setMonitorPanelOpen(false);
+                  setMonitorConfirmed(false);
+                }}
+              >
+                Limpar seleção
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 mb-3">
+            {monitoredItemsList.map(opt => (
+              <span
+                key={opt.symbol}
+                className="inline-flex items-center gap-2 px-2.5 py-1 rounded border border-[#24515e] bg-[#0c2936] text-xs font-mono text-slate-100"
+              >
+                <span className={opt.optionType === "CALL" ? "text-emerald-300" : "text-rose-300"}>
+                  {opt.optionType}
+                </span>
+                <strong>{opt.symbol}</strong>
+                <span className="text-slate-400">
+                  {opt.underlyingSymbol} ({opt.sector ?? "B3"}) · {fmtBRL(opt.ask ?? opt.last ?? opt.mid)}
+                </span>
+                <button
+                  type="button"
+                  className="text-slate-400 hover:text-rose-300 bg-transparent border-0 p-0 ml-1"
+                  onClick={() => toggleSelectForMonitor(opt)}
+                  aria-label={`Remover ${opt.symbol}`}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+
+          {monitorPanelOpen && (
+            <div className="space-y-3 pt-2 border-t border-[#183846]">
+              <div className="sim-form-grid">
+                <label className="sim-field">
+                  <span>Quantidade por opção (lote)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={100}
+                    className="select-field"
+                    value={monitorQty}
+                    onChange={e => setMonitorQty(e.target.value)}
+                  />
+                </label>
+                <label className="sim-field">
+                  <span>Stop automático (% queda)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={99}
+                    className="select-field"
+                    value={monitorStopPct}
+                    onChange={e => setMonitorStopPct(e.target.value)}
+                    placeholder="Ex.: 30"
+                  />
+                </label>
+                <label className="sim-field">
+                  <span>Alvo automático (% alta)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    className="select-field"
+                    value={monitorTargetPct}
+                    onChange={e => setMonitorTargetPct(e.target.value)}
+                    placeholder="Ex.: 50"
+                  />
+                </label>
+                <label className="sim-field">
+                  <span>Slippage estimado (%)</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    className="select-field"
+                    value={monitorSlippage}
+                    onChange={e => setMonitorSlippage(e.target.value)}
+                  />
+                </label>
+                <label className="sim-field">
+                  <span>Corretagem estimada (R$)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    className="select-field"
+                    value={monitorBrokerage}
+                    onChange={e => setMonitorBrokerage(e.target.value)}
+                  />
+                </label>
+                <div className="sim-field">
+                  <span>Investimento bruto estimado</span>
+                  <div className="select-field font-mono text-teal-300 flex items-center">
+                    {fmtBRL(
+                      monitoredItemsList.reduce(
+                        (acc, o) => acc + (o.ask ?? o.last ?? o.mid ?? 0) * Math.max(1, Math.floor(Number(monitorQty) || 100)),
+                        0
+                      )
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <label className="sim-confirm-box">
+                <input
+                  type="checkbox"
+                  checked={monitorConfirmed}
+                  onChange={e => setMonitorConfirmed(e.target.checked)}
+                />
+                <span>
+                  <strong>Confirmação obrigatória:</strong> Esta operação será registrada somente como <strong>SIMULAÇÃO</strong> (gravando a compra com taxas B3 e slippage para acompanhamento realista). Nenhuma ordem será enviada à corretora.
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="sim-primary-btn"
+                  disabled={!monitorConfirmed || monitorBusy || monitoredItemsList.length === 0}
+                  onClick={() => void handleConfirmMonitorAsBuy()}
+                >
+                  <CheckCircle2 size={15} />
+                  {monitorBusy
+                    ? "Gravando monitoramento..."
+                    : `Gravar compra simulada (${monitoredItemsList.length} ${monitoredItemsList.length === 1 ? "opção" : "opções"})`}
+                </button>
+                <button
+                  type="button"
+                  className="outline-button"
+                  onClick={() => setMonitorPanelOpen(false)}
+                >
+                  Minimizar
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* =====================================================================
           1. VISÃO GERAL
          ===================================================================== */}
       {section === "Visão Geral" && (
         <>
+          {/* Cross-sector Most Favorable Option Radar */}
+          <section className="panel options-panel">
+            <div className="panel-head">
+              <div>
+                <span className="eyebrow text-teal-300">
+                  <Sparkles size={12} className="inline mr-1" />
+                  SUGESTÃO QUANTITATIVA MULTI-SETOR · INDEPENDENTE DO SETOR ({mostTraded?.underlyingsQueried.length ?? 0} ATIVOS ANALISADOS)
+                </span>
+                <h2>Opção mais favorável agora (ranking transparente 0–100)</h2>
+              </div>
+              <div className="panel-tools">
+                <div className="segmented">
+                  {(["ALL", "CALL", "PUT"] as const).map(t => (
+                    <button
+                      key={t}
+                      type="button"
+                      className={favTypeFilter === t ? "selected" : ""}
+                      onClick={() => setFavTypeFilter(t)}
+                    >
+                      {t === "ALL" ? "Todas" : `Melhor ${t}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {loading && favorableSuggestions.length === 0 ? (
+              <div className="empty-cell">Analisando opções de todos os setores (Petróleo, Mineração, Bancos, Energia, Saneamento, ETFs, Indústria)...</div>
+            ) : favorableSuggestions.length === 0 ? (
+              <div className="empty-cell">
+                Nenhuma opção elegível encontrada com preço observado, liquidez mínima e DTE ≥ 7 dias no momento.
+              </div>
+            ) : (
+              <div className="p-4 space-y-4">
+                {(() => {
+                  const top = favorableSuggestions[0];
+                  const o = top.option;
+                  const ev = top.evaluation;
+                  const isChecked = Boolean(selectedForMonitor[o.symbol]);
+                  return (
+                    <div className="border border-teal-500/40 rounded-lg bg-[#081f2b] p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="pill pill-cyan">TOP #1 MULTI-SETOR</span>
+                            <span className={`option-type ${o.optionType === "CALL" ? "call" : "put"}`}>
+                              {o.optionType}
+                            </span>
+                            <strong className="font-mono text-lg text-slate-100">{o.symbol}</strong>
+                            <span className="font-mono text-xs text-slate-300">
+                              {o.underlyingSymbol} · Setor: <strong className="text-teal-300">{o.sector ?? "B3"}</strong>
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-400 m-0 mt-1">
+                            Strike {fmtBRL(o.strike)} ({fmtSignedPct(o.distancePercent)} do spot {fmtBRL(o.spotPrice)}) · Venc. {fmtDateShort(o.expirationDate)} ({o.dte}d) · Fonte {o.source} ({o.dataStatus})
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="px-3 py-1.5 rounded bg-[#0e3640] border border-teal-500/40 text-right">
+                            <div className="text-[10px] font-mono text-slate-400">SCORE FAVORABILIDADE</div>
+                            <div className="font-mono text-base font-semibold text-teal-300">
+                              {ev.score}/100 · {ev.tier}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="sim-primary-btn"
+                            onClick={() => startMonitorSingleOption(o)}
+                          >
+                            <Eye size={15} /> {isChecked ? "Selecionada · Gravar Compra" : "Monitorar como Compra"}
+                          </button>
+                          <button
+                            type="button"
+                            className="outline-button"
+                            onClick={() => openSimulateForOption(o, "COMPRA")}
+                          >
+                            Boleta completa
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="sim-pos-metrics">
+                        <div>
+                          <span>Último Prêmio</span>
+                          <strong className="tabular-nums">{fmtBRL(o.last)}</strong>
+                          <small>Bid/Ask: {o.bid != null ? fmtBRL(o.bid) : "N/D"} / {o.ask != null ? fmtBRL(o.ask) : "N/D"}</small>
+                        </div>
+                        <div>
+                          <span>Vol. Fin. (Obs.)</span>
+                          <strong className="tabular-nums">{o.financialVolume != null ? fmtBRL(o.financialVolume, 0) : "N/D"}</strong>
+                          <small>{o.tradesCount ?? "N/D"} negócios</small>
+                        </div>
+                        <div>
+                          <span>Delta / Gamma</span>
+                          <strong className="tabular-nums">{fmtNum(o.greeks.delta, "", 3)}</strong>
+                          <small>Γ {fmtNum(o.greeks.gamma, "", 4)}</small>
+                        </div>
+                        <div>
+                          <span>Theta / IV vs HV20</span>
+                          <strong className="tabular-nums">{fmtNum(o.greeks.thetaCalendar, "", 4)}/d</strong>
+                          <small>IV {fmtNum(o.greeks.impliedVolatility, "%", 1)} · HV {fmtNum(o.greeks.historicalVolatility, "%", 1)}</small>
+                        </div>
+                        <div>
+                          <span>Decomposição Score</span>
+                          <strong className="tabular-nums">Liq {ev.breakdown.liquidityPoints}/35 · Δ {ev.breakdown.deltaEfficiencyPoints}/25</strong>
+                          <small>DTE {ev.breakdown.dteWindowPoints}/20 · Vol/Θ {ev.breakdown.volatilityThetaPoints}/15</small>
+                        </div>
+                        <div>
+                          <span>Liquidez B3</span>
+                          <strong className="tabular-nums">{o.liquidityScore}/100</strong>
+                          <small>{o.liquidityTier}</small>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                        <div className="bg-[#091a24] border border-[#173644] rounded p-2.5">
+                          <strong className="text-emerald-300 block mb-1">Por que está no topo agora:</strong>
+                          <ul className="m-0 pl-4 space-y-0.5 text-slate-300">
+                            {ev.highlights.map((h, i) => (
+                              <li key={i}>{h}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div className="bg-[#091a24] border border-[#3d311f] rounded p-2.5">
+                          <strong className="text-amber-300 block mb-1">Riscos e limitações observadas:</strong>
+                          <ul className="m-0 pl-4 space-y-0.5 text-slate-300">
+                            {ev.risks.length > 0 ? (
+                              ev.risks.map((r, i) => <li key={i}>{r}</li>)
+                            ) : (
+                              <li>Sem alertas adicionais nos critérios observados.</li>
+                            )}
+                          </ul>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {favorableSuggestions.length > 1 && (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Sel.</th>
+                          <th>#</th>
+                          <th>Opção / Setor</th>
+                          <th>Tipo</th>
+                          <th>Strike / DTE</th>
+                          <th>Último</th>
+                          <th>Vol. Fin. (Obs.)</th>
+                          <th>Δ / IV</th>
+                          <th>Score</th>
+                          <th>Ação</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {favorableSuggestions.map(item => {
+                          const opt = item.option;
+                          const checked = Boolean(selectedForMonitor[opt.symbol]);
+                          return (
+                            <tr key={`fav-${opt.symbol}`}>
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSelectForMonitor(opt)}
+                                  aria-label={`Selecionar ${opt.symbol} para monitorar`}
+                                />
+                              </td>
+                              <td className="mono font-semibold text-teal-300">#{item.rank}</td>
+                              <td>
+                                <div className="asset">
+                                  <b>{opt.symbol}</b>
+                                  <span>{opt.underlyingSymbol} · {opt.sector ?? "B3"}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <span className={`option-type ${opt.optionType === "CALL" ? "call" : "put"}`}>
+                                  {opt.optionType}
+                                </span>
+                              </td>
+                              <td className="mono tabular-nums">
+                                {fmtBRL(opt.strike)}
+                                <small>{opt.dte ?? "N/D"}d</small>
+                              </td>
+                              <td className="mono tabular-nums font-medium text-slate-100">{fmtBRL(opt.last)}</td>
+                              <td className="mono tabular-nums">
+                                {opt.financialVolume != null ? fmtBRL(opt.financialVolume, 0) : "N/D"}
+                                <small>{opt.tradesCount ?? "N/D"} neg.</small>
+                              </td>
+                              <td className="mono tabular-nums">
+                                Δ {fmtNum(opt.greeks.delta, "", 2)}
+                                <small>IV {fmtNum(opt.greeks.impliedVolatility, "%", 1)}</small>
+                              </td>
+                              <td className="mono tabular-nums">
+                                <StatusLabel text={`${item.evaluation.score}/100`} tone={item.evaluation.score >= 70 ? "up" : "cyan"} />
+                                <small>{item.evaluation.tier}</small>
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="sim-action-btn"
+                                  onClick={() => startMonitorSingleOption(opt)}
+                                >
+                                  <Eye size={13} /> Monitorar (Compra)
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div className="text-[11px] text-slate-400">
+                  <strong className="text-amber-300">Nota educacional:</strong> {FAVORABILITY_DISCLAIMER}
+                </div>
+              </div>
+            )}
+          </section>
+
           <section className="kpi-grid">
             <div className="kpi-card">
               <span>Patrimônio simulado (Conservador)</span>
@@ -855,6 +1399,7 @@ export function OptionsPaperSimulator() {
                 onChange={e => setMtSort(e.target.value as typeof mtSort)}
                 aria-label="Ordenar opções"
               >
+                <option value="opportunityScore">Ordenar: Mais favorável (Multi-Setor)</option>
                 <option value="financialVolume">Ordenar: Volume financeiro</option>
                 <option value="tradesCount">Ordenar: Nº de negócios</option>
                 <option value="liquidityScore">Ordenar: Score liquidez</option>
@@ -918,7 +1463,8 @@ export function OptionsPaperSimulator() {
             <table>
               <thead>
                 <tr>
-                  <th>Opção / Ativo</th>
+                  <th>Sel.</th>
+                  <th>Opção / Setor</th>
                   <th>Tipo</th>
                   <th>Strike / Dist.</th>
                   <th>Venc. / DTE</th>
@@ -931,96 +1477,117 @@ export function OptionsPaperSimulator() {
                   <th>Delta / Gamma</th>
                   <th>Theta / Vega</th>
                   <th>IV (Calc.)</th>
-                  <th>Liquidez (0–100)</th>
+                  <th>Liquidez / Favor.</th>
                   <th>Status / Hora</th>
-                  <th>Ação</th>
+                  <th>Monitorar / Simular</th>
                 </tr>
               </thead>
               <tbody>
                 {loading && filteredMostTraded.length === 0 ? (
                   <tr>
-                    <td colSpan={16} className="empty-cell">Carregando opções mais negociadas da B3...</td>
+                    <td colSpan={17} className="empty-cell">Carregando opções mais negociadas da B3...</td>
                   </tr>
                 ) : filteredMostTraded.length === 0 ? (
                   <tr>
-                    <td colSpan={16} className="empty-cell">Nenhuma opção encontrada para os filtros selecionados.</td>
+                    <td colSpan={17} className="empty-cell">Nenhuma opção encontrada para os filtros selecionados.</td>
                   </tr>
                 ) : (
-                  filteredMostTraded.slice(0, 80).map(opt => (
-                    <tr key={`${opt.symbol}-${opt.expirationDate}`}>
-                      <td>
-                        <div className="asset">
-                          <b>{opt.symbol}</b>
-                          <span>{opt.underlyingSymbol} · {opt.moneyness ?? "N/D"}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className={`option-type ${opt.optionType === "CALL" ? "call" : "put"}`}>
-                          {opt.optionType}
-                        </span>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {fmtBRL(opt.strike)}
-                        <small>{fmtSignedPct(opt.distancePercent)}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {fmtDateShort(opt.expirationDate)}
-                        <small className={opt.dte != null && opt.dte < 7 ? "text-down" : ""}>
-                          {opt.dte != null ? `${opt.dte}d` : "N/D"}
-                        </small>
-                      </td>
-                      <td className="mono tabular-nums font-medium text-slate-100">{fmtBRL(opt.last)}</td>
-                      <td className="mono tabular-nums">
-                        {opt.bid != null ? fmtBRL(opt.bid) : "N/D"} / {opt.ask != null ? fmtBRL(opt.ask) : "N/D"}
-                        <small>Mid: {opt.mid != null ? fmtBRL(opt.mid) : "N/D"}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {opt.spreadPercent != null ? fmtNum(opt.spreadPercent, "%", 1) : "N/D"}
-                        <small>{opt.spreadValue != null ? fmtBRL(opt.spreadValue) : "Indisp."}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {opt.financialVolume != null ? fmtBRL(opt.financialVolume, 0) : "N/D"}
-                        <small>{opt.financialVolumeStatus}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {opt.tradesCount != null ? opt.tradesCount.toLocaleString("pt-BR") : "N/D"}
-                        <small>{opt.tradesCountStatus}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {opt.openInterest != null ? opt.openInterest.toLocaleString("pt-BR") : "N/D"}
-                        <small>{opt.openInterestStatus}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        Δ {fmtNum(opt.greeks.delta, "", 3)}
-                        <small>Γ {fmtNum(opt.greeks.gamma, "", 4)}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        Θ {fmtNum(opt.greeks.thetaCalendar, "", 4)}
-                        <small>ν {fmtNum(opt.greeks.vega, "", 3)}</small>
-                      </td>
-                      <td className="mono tabular-nums">
-                        {opt.greeks.impliedVolatility != null ? fmtNum(opt.greeks.impliedVolatility, "%", 1) : "N/D"}
-                        <small>{opt.greeks.quality.impliedVolatility}</small>
-                      </td>
-                      <td className="mono tabular-nums" title={`Vol:${opt.liquidityBreakdown.financialVolumeScore}/30 · Neg:${opt.liquidityBreakdown.tradesCountScore}/25 · OI:${opt.liquidityBreakdown.openInterestScore}/15 · Book:${opt.liquidityBreakdown.bidAskScore}/15 · Spread:${opt.liquidityBreakdown.spreadScore}/10 · Fresh:${opt.liquidityBreakdown.freshnessScore}/5`}>
-                        <StatusLabel text={`${opt.liquidityScore}/100`} tone={liquidityTone(opt.liquidityScore)} />
-                        <small>{opt.liquidityTier}</small>
-                      </td>
-                      <td className="mono">
-                        <StatusLabel text={opt.dataStatus} tone={statusTone(opt.dataStatus)} />
-                        <small>{fmtDate(opt.timestamp)}</small>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="sim-action-btn"
-                          onClick={() => openSimulateForOption(opt, "COMPRA")}
-                        >
-                          Simular operação
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  filteredMostTraded.slice(0, 80).map(opt => {
+                    const checked = Boolean(selectedForMonitor[opt.symbol]);
+                    return (
+                      <tr key={`${opt.symbol}-${opt.expirationDate}`} className={checked ? "selected-row" : ""}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelectForMonitor(opt)}
+                            aria-label={`Selecionar ${opt.symbol} para monitorar`}
+                          />
+                        </td>
+                        <td>
+                          <div className="asset">
+                            <b>{opt.symbol}</b>
+                            <span>{opt.underlyingSymbol} · {opt.sector ?? "B3"} · {opt.moneyness ?? "N/D"}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`option-type ${opt.optionType === "CALL" ? "call" : "put"}`}>
+                            {opt.optionType}
+                          </span>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {fmtBRL(opt.strike)}
+                          <small>{fmtSignedPct(opt.distancePercent)}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {fmtDateShort(opt.expirationDate)}
+                          <small className={opt.dte != null && opt.dte < 7 ? "text-down" : ""}>
+                            {opt.dte != null ? `${opt.dte}d` : "N/D"}
+                          </small>
+                        </td>
+                        <td className="mono tabular-nums font-medium text-slate-100">{fmtBRL(opt.last)}</td>
+                        <td className="mono tabular-nums">
+                          {opt.bid != null ? fmtBRL(opt.bid) : "N/D"} / {opt.ask != null ? fmtBRL(opt.ask) : "N/D"}
+                          <small>Mid: {opt.mid != null ? fmtBRL(opt.mid) : "N/D"}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {opt.spreadPercent != null ? fmtNum(opt.spreadPercent, "%", 1) : "N/D"}
+                          <small>{opt.spreadValue != null ? fmtBRL(opt.spreadValue) : "Indisp."}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {opt.financialVolume != null ? fmtBRL(opt.financialVolume, 0) : "N/D"}
+                          <small>{opt.financialVolumeStatus}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {opt.tradesCount != null ? opt.tradesCount.toLocaleString("pt-BR") : "N/D"}
+                          <small>{opt.tradesCountStatus}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {opt.openInterest != null ? opt.openInterest.toLocaleString("pt-BR") : "N/D"}
+                          <small>{opt.openInterestStatus}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          Δ {fmtNum(opt.greeks.delta, "", 3)}
+                          <small>Γ {fmtNum(opt.greeks.gamma, "", 4)}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          Θ {fmtNum(opt.greeks.thetaCalendar, "", 4)}
+                          <small>ν {fmtNum(opt.greeks.vega, "", 3)}</small>
+                        </td>
+                        <td className="mono tabular-nums">
+                          {opt.greeks.impliedVolatility != null ? fmtNum(opt.greeks.impliedVolatility, "%", 1) : "N/D"}
+                          <small>{opt.greeks.quality.impliedVolatility}</small>
+                        </td>
+                        <td className="mono tabular-nums" title={`Vol:${opt.liquidityBreakdown.financialVolumeScore}/30 · Neg:${opt.liquidityBreakdown.tradesCountScore}/25 · OI:${opt.liquidityBreakdown.openInterestScore}/15 · Book:${opt.liquidityBreakdown.bidAskScore}/15 · Spread:${opt.liquidityBreakdown.spreadScore}/10 · Fresh:${opt.liquidityBreakdown.freshnessScore}/5`}>
+                          <StatusLabel text={`Liq ${opt.liquidityScore}`} tone={liquidityTone(opt.liquidityScore)} />
+                          <small>Fav: {opt.opportunityScore != null ? `${opt.opportunityScore}/100` : "N/D"}</small>
+                        </td>
+                        <td className="mono">
+                          <StatusLabel text={opt.dataStatus} tone={statusTone(opt.dataStatus)} />
+                          <small>{fmtDate(opt.timestamp)}</small>
+                        </td>
+                        <td>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              className="sim-action-btn"
+                              onClick={() => startMonitorSingleOption(opt)}
+                              title="Gravar como compra simulada realista e acompanhar P&L"
+                            >
+                              <Eye size={13} /> Monitorar
+                            </button>
+                            <button
+                              type="button"
+                              className="outline-button py-1 px-2 text-[11px]"
+                              onClick={() => openSimulateForOption(opt, "COMPRA")}
+                            >
+                              Boleta
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1031,34 +1598,54 @@ export function OptionsPaperSimulator() {
             {loading && filteredMostTraded.length === 0 ? (
               <div className="empty-cell">Carregando opções mais negociadas...</div>
             ) : (
-              filteredMostTraded.slice(0, 40).map(opt => (
-                <article key={`m-${opt.symbol}-${opt.expirationDate}`} className="sim-mobile-card">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <strong className="font-mono text-sm text-slate-100">{opt.symbol}</strong>
-                      <div className="text-[11px] text-slate-400">
-                        {opt.underlyingSymbol} · {opt.optionType} · Strike {fmtBRL(opt.strike)} · Venc. {fmtDateShort(opt.expirationDate)} ({opt.dte ?? "N/D"}d)
-                      </div>
+              filteredMostTraded.slice(0, 40).map(opt => {
+                const checked = Boolean(selectedForMonitor[opt.symbol]);
+                return (
+                  <article key={`m-${opt.symbol}-${opt.expirationDate}`} className="sim-mobile-card">
+                    <div className="flex items-start justify-between gap-2">
+                      <label className="flex items-start gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="mt-1 w-4 h-4 accent-teal-400"
+                          checked={checked}
+                          onChange={() => toggleSelectForMonitor(opt)}
+                        />
+                        <div>
+                          <strong className="font-mono text-sm text-slate-100">{opt.symbol}</strong>
+                          <div className="text-[11px] text-slate-400">
+                            {opt.underlyingSymbol} ({opt.sector ?? "B3"}) · {opt.optionType} · Strike {fmtBRL(opt.strike)} · {opt.dte ?? "N/D"}d
+                          </div>
+                        </div>
+                      </label>
+                      <StatusLabel text={opt.dataStatus} tone={statusTone(opt.dataStatus)} />
                     </div>
-                    <StatusLabel text={opt.dataStatus} tone={statusTone(opt.dataStatus)} />
-                  </div>
-                  <div className="sim-mobile-metrics">
-                    <div><span>Último</span><strong className="tabular-nums">{fmtBRL(opt.last)}</strong></div>
-                    <div><span>Bid / Ask</span><strong className="tabular-nums">{opt.bid != null ? fmtBRL(opt.bid) : "N/D"} / {opt.ask != null ? fmtBRL(opt.ask) : "N/D"}</strong></div>
-                    <div><span>Vol. Fin. (Obs.)</span><strong className="tabular-nums">{opt.financialVolume != null ? fmtBRL(opt.financialVolume, 0) : "N/D"}</strong></div>
-                    <div><span>Negócios / OI</span><strong className="tabular-nums">{opt.tradesCount ?? "N/D"} / N/D</strong></div>
-                    <div><span>Liquidez</span><strong className="tabular-nums">{opt.liquidityScore}/100 ({opt.liquidityTier})</strong></div>
-                    <div><span>Δ / Θ / IV</span><strong className="tabular-nums">{fmtNum(opt.greeks.delta, "", 2)} / {fmtNum(opt.greeks.thetaCalendar, "", 3)} / {fmtNum(opt.greeks.impliedVolatility, "%", 1)}</strong></div>
-                  </div>
-                  <button
-                    type="button"
-                    className="sim-action-btn w-full justify-center min-h-[44px]"
-                    onClick={() => openSimulateForOption(opt, "COMPRA")}
-                  >
-                    Simular operação ({opt.symbol})
-                  </button>
-                </article>
-              ))
+                    <div className="sim-mobile-metrics">
+                      <div><span>Último</span><strong className="tabular-nums">{fmtBRL(opt.last)}</strong></div>
+                      <div><span>Favorab.</span><strong className="tabular-nums text-teal-300">{opt.opportunityScore != null ? `${opt.opportunityScore}/100` : "N/D"}</strong></div>
+                      <div><span>Vol. Fin. (Obs.)</span><strong className="tabular-nums">{opt.financialVolume != null ? fmtBRL(opt.financialVolume, 0) : "N/D"}</strong></div>
+                      <div><span>Negócios / OI</span><strong className="tabular-nums">{opt.tradesCount ?? "N/D"} / N/D</strong></div>
+                      <div><span>Liquidez</span><strong className="tabular-nums">{opt.liquidityScore}/100</strong></div>
+                      <div><span>Δ / Θ / IV</span><strong className="tabular-nums">{fmtNum(opt.greeks.delta, "", 2)} / {fmtNum(opt.greeks.thetaCalendar, "", 3)} / {fmtNum(opt.greeks.impliedVolatility, "%", 1)}</strong></div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 mt-2.5">
+                      <button
+                        type="button"
+                        className="sim-primary-btn min-h-[44px] text-xs"
+                        onClick={() => startMonitorSingleOption(opt)}
+                      >
+                        <Eye size={14} /> Monitorar (Compra)
+                      </button>
+                      <button
+                        type="button"
+                        className="sim-action-btn min-h-[44px] justify-center"
+                        onClick={() => openSimulateForOption(opt, "COMPRA")}
+                      >
+                        Boleta completa
+                      </button>
+                    </div>
+                  </article>
+                );
+              })
             )}
           </div>
         </section>

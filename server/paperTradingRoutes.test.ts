@@ -113,12 +113,25 @@ describe("REST API do Simulador de Operações em Opções B3", () => {
               limitationNotice: "Nenhuma cotação inventada.",
             };
           }
-          const opt = sampleOption();
+          const opt1 = sampleOption();
+          const opt2 = sampleOption({
+            symbol: "EQTLF350",
+            underlyingSymbol: "EQTL3",
+            sector: "Distribuição de energia",
+            strike: 35,
+            spotPrice: 35,
+            dte: 35,
+            last: 1.65,
+            bid: 1.62,
+            ask: 1.68,
+            financialVolume: 2_400_000,
+            tradesCount: 320,
+          });
           return {
             fetchedAt: FIXED_NOW.toISOString(),
-            underlyingsQueried: ["PETR4"],
-            options: [opt],
-            totalAvailable: 1,
+            underlyingsQueried: ["PETR4", "EQTL3"],
+            options: [opt1, opt2],
+            totalAvailable: 2,
             sourceSummary: "opcoes.net.br",
             dataStatus: "ATRASADO",
             warnings: [],
@@ -141,7 +154,26 @@ describe("REST API do Simulador de Operações em Opções B3", () => {
           limitationNotice: "Somente simulação.",
           warnings: [],
         }),
-        findOption: async symbol => (feedAvailable && symbol === "PETRF400" ? sampleOption() : null),
+        findOption: async symbol => {
+          if (!feedAvailable) return null;
+          if (symbol === "PETRF400") return sampleOption();
+          if (symbol === "EQTLF350") {
+            return sampleOption({
+              symbol: "EQTLF350",
+              underlyingSymbol: "EQTL3",
+              sector: "Distribuição de energia",
+              strike: 35,
+              spotPrice: 35,
+              dte: 35,
+              last: 1.65,
+              bid: 1.62,
+              ask: 1.68,
+              financialVolume: 2_400_000,
+              tradesCount: 320,
+            });
+          }
+          return null;
+        },
         getOverview: async () => ({
           fetchedAt: FIXED_NOW.toISOString(),
           usdBrl: 5.5,
@@ -192,7 +224,7 @@ describe("REST API do Simulador de Operações em Opções B3", () => {
     expect(okRes.status).toBe(200);
     const okBody = await okRes.json();
     expect(okBody.mode).toBe("PAPER_TRADING_ONLY");
-    expect(okBody.options).toHaveLength(1);
+    expect(okBody.options).toHaveLength(2);
     expect(okBody.options[0].symbol).toBe("PETRF400");
     expect(okBody.options[0].openInterestStatus).toBe("INDISPONIVEL");
 
@@ -318,5 +350,104 @@ describe("REST API do Simulador de Operações em Opções B3", () => {
     expect(qualityBody.paperTradingOnly).toBe(true);
     expect(Array.isArray(qualityBody.recentAuditLogs)).toBe(true);
     expect(qualityBody.recentAuditLogs.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("sugere a opção mais favorável independente do setor em GET /api/options/most-favorable", async () => {
+    const res = await fetch(`${baseUrl}/api/options/most-favorable`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.mode).toBe("PAPER_TRADING_ONLY");
+    expect(body.bestOverall).not.toBeNull();
+    expect(body.suggestions.length).toBeGreaterThanOrEqual(2);
+    const sectors = body.suggestions.map((s: { option: { sector?: string } }) => s.option.sector);
+    expect(sectors).toContain("Distribuição de energia");
+    expect(sectors).toContain("Petróleo");
+    expect(body.disclaimer).toContain("educacional");
+  });
+
+  it("grava 1 ou várias opções monitoradas como COMPRA simulada realista em POST /api/paper-trading/monitor-buy e respeita guardrails", async () => {
+    const blockedLive = await fetch(`${baseUrl}/api/paper-trading/monitor-buy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [
+          {
+            symbol: "EQTLF350",
+            underlyingSymbol: "EQTL3",
+            optionType: "CALL",
+            strike: 35,
+            expirationDate: "2026-07-01",
+            quantity: 100,
+          },
+        ],
+        simulationConfirmed: true,
+        executionMode: "LIVE",
+      }),
+    });
+    expect(blockedLive.status).toBe(403);
+
+    const unconfirmed = await fetch(`${baseUrl}/api/paper-trading/monitor-buy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [
+          {
+            symbol: "EQTLF350",
+            underlyingSymbol: "EQTL3",
+            optionType: "CALL",
+            strike: 35,
+            expirationDate: "2026-07-01",
+            quantity: 100,
+          },
+        ],
+        simulationConfirmed: false,
+      }),
+    });
+    expect(unconfirmed.status).toBe(400);
+
+    const batchRes = await fetch(`${baseUrl}/api/paper-trading/monitor-buy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [
+          {
+            symbol: "PETRF400",
+            underlyingSymbol: "PETR4",
+            optionType: "CALL",
+            strike: 40,
+            expirationDate: "2026-07-01",
+            quantity: 100,
+          },
+          {
+            symbol: "EQTLF350",
+            underlyingSymbol: "EQTL3",
+            optionType: "CALL",
+            strike: 35,
+            expirationDate: "2026-07-01",
+            quantity: 200,
+          },
+        ],
+        stopLossPct: 30,
+        takeProfitPct: 50,
+        brokerageFee: 2.5,
+        slippagePercent: 0.5,
+        simulationConfirmed: true,
+      }),
+    });
+    expect(batchRes.status).toBe(201);
+    const batchBody = await batchRes.json();
+    expect(batchBody.mode).toBe("PAPER_TRADING");
+    expect(batchBody.registeredCount).toBe(2);
+    expect(batchBody.skippedCount).toBe(0);
+    expect(batchBody.registered.map((r: { symbol: string }) => r.symbol)).toEqual(["PETRF400", "EQTLF350"]);
+    expect(batchBody.registered[1].effectivePrice).toBeGreaterThan(1.65);
+
+    const posRes = await fetch(`${baseUrl}/api/paper-trading/positions`);
+    const posBody = await posRes.json();
+    const eqtlPos = posBody.positions.find((p: { symbol: string }) => p.symbol === "EQTLF350");
+    expect(eqtlPos).toBeDefined();
+    expect(eqtlPos.quantity).toBe(200);
+    expect(eqtlPos.technicalStop).toBeGreaterThan(0);
+    expect(eqtlPos.priceTarget).toBeGreaterThan(eqtlPos.averageEntryPrice);
   });
 });

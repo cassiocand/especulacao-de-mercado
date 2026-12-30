@@ -2,11 +2,12 @@ import { type CSSProperties, type FormEvent, useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, BookOpen, Briefcase, CheckCircle2,
-  ClipboardCheck, Database, Download, ExternalLink, Gauge, Globe, Layers3, Menu, Printer,
+  ClipboardCheck, Database, Download, ExternalLink, Eye, Gauge, Globe, Layers3, Menu, Printer,
   RefreshCw, Search, ShieldCheck, TrendingDown, TrendingUp, X,
 } from "lucide-react";
 import { OptionsPaperSimulator } from "@/components/OptionsPaperSimulator";
 import { ConnectionStatusBadge, OfflineIndicator, PWAInstallButton } from "@/components/PWAControls";
+import type { NormalizedOptionQuote } from "@shared/optionsSimulator";
 
 const baseStocks = [
   { ticker: "VALE3", name: "Vale ON", sector: "Mineração" },
@@ -116,6 +117,7 @@ type OptionRow = {
   strikeRaw: number | null;
   distance: string;
   expiry: string;
+  expirationIso: string;
   premium: string;
   premiumRaw: number | null;
   premiumPct: string;
@@ -301,6 +303,8 @@ export default function Home() {
   const [volOrder, setVolOrder] = useState<"desc" | "asc">("desc");
   const [rankingCriterion, setRankingCriterion] = useState<"score" | "changeDesc" | "changeAsc" | "rsiAsc" | "volDesc" | "volumeDesc">("score");
   const [selectedStudyCode, setSelectedStudyCode] = useState("");
+  const [scannerSelectedOptions, setScannerSelectedOptions] = useState<Record<string, OptionRow>>({});
+  const [pendingMonitorSeeds, setPendingMonitorSeeds] = useState<NormalizedOptionQuote[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showNotice, setShowNotice] = useState(true);
   const [showDisclaimer, setShowDisclaimer] = useState(true);
@@ -531,6 +535,7 @@ export default function Home() {
       strikeRaw: item.strike,
       distance: formatSignedPercent(item.distancePercent),
       expiry: formatDateShort(item.expirationDate),
+      expirationIso: item.expirationDate,
       premium: formatNumber(item.close, "", 2, 2),
       premiumRaw: item.close,
       premiumPct: formatNumber(item.premiumPercent, "%", 2, 2),
@@ -544,6 +549,106 @@ export default function Home() {
       isLive: true,
     }));
   }, [opcoesNetQuery.data]);
+
+  const toMonitorSeed = (option: OptionRow): NormalizedOptionQuote => {
+    const spotPrice = opcoesNetQuery.data?.spotPrice ?? null;
+    const dteMs = option.expirationIso ? Date.parse(`${option.expirationIso}T18:00:00Z`) - Date.now() : NaN;
+    const dte = Number.isFinite(dteMs) ? Math.max(0, Math.ceil(dteMs / 86_400_000)) : null;
+    const stockSector =
+      overviewQuery.data?.equities.find(e => e.symbol === option.asset)?.sector ??
+      baseStocks.find(s => s.ticker === option.asset)?.sector ??
+      null;
+    return {
+      symbol: option.code,
+      underlyingSymbol: option.asset,
+      optionType: option.type,
+      style: option.style === "A" ? "Americana" : option.style === "E" ? "Europeia" : null,
+      moneyness: option.moneyness,
+      strike: option.strikeRaw,
+      expirationDate: option.expirationIso,
+      dte,
+      dteBusinessDays: dte != null ? Math.max(0, Math.round((dte * 5) / 7)) : null,
+      spotPrice,
+      distancePercent:
+        spotPrice != null && spotPrice > 0 && option.strikeRaw != null
+          ? Number((((option.strikeRaw - spotPrice) / spotPrice) * 100).toFixed(2))
+          : null,
+      bid: null,
+      ask: null,
+      last: option.premiumRaw,
+      mid: null,
+      spreadValue: null,
+      spreadPercent: null,
+      volume: null,
+      volumeStatus: "INDISPONIVEL",
+      financialVolume: option.volumeRaw,
+      financialVolumeStatus: option.volumeRaw != null ? "OBSERVADA" : "INDISPONIVEL",
+      tradesCount: option.trades,
+      tradesCountStatus: option.trades != null ? "OBSERVADA" : "INDISPONIVEL",
+      openInterest: null,
+      openInterestStatus: "INDISPONIVEL",
+      timestamp: null,
+      source: "opcoes.net.br",
+      delayMinutes: 15,
+      dataStatus: option.premiumRaw != null ? "ATRASADO" : "INDISPONIVEL",
+      isStale: false,
+      isEstimated: false,
+      greeks: {
+        theoreticalPrice: null,
+        delta: null,
+        gamma: null,
+        thetaCalendar: null,
+        thetaTradingDay: null,
+        vega: null,
+        impliedVolatility: null,
+        historicalVolatility: null,
+        riskNeutralItmProb: null,
+        riskFreeRate: null,
+        quality: {
+          greeks: "INDISPONIVEL",
+          impliedVolatility: "INDISPONIVEL",
+          historicalVolatility: "INDISPONIVEL",
+          riskNeutralItmProb: "INDISPONIVEL",
+        },
+        disclaimer: "Calculado no motor do simulador.",
+      },
+      liquidityScore: option.liquidity === "Alta" ? 80 : option.liquidity === "Média" ? 60 : 30,
+      liquidityBreakdown: {
+        financialVolumeScore: 0,
+        tradesCountScore: 0,
+        openInterestScore: 0,
+        bidAskScore: 0,
+        spreadScore: 0,
+        freshnessScore: 0,
+        total: option.liquidity === "Alta" ? 80 : option.liquidity === "Média" ? 60 : 30,
+      },
+      liquidityTier:
+        option.liquidity === "Alta" ? "Alta liquidez" : option.liquidity === "Média" ? "Liquidez aceitável" : "Baixa liquidez",
+      opportunityScore: null,
+      opportunityNote: "Liquidez não implica oportunidade de lucro.",
+      sector: stockSector ?? undefined,
+    };
+  };
+
+  const launchMonitorAsBuy = (rowsToMonitor: OptionRow[]) => {
+    const valid = rowsToMonitor.filter(r => r.strikeRaw != null && r.expirationIso);
+    if (valid.length === 0) return;
+    setPendingMonitorSeeds(valid.map(toMonitorSeed));
+    setScannerSelectedOptions({});
+    handleNavChange("Simulação de Operações");
+  };
+
+  const toggleScannerMonitorSelection = (option: OptionRow) => {
+    setScannerSelectedOptions(prev => {
+      const next = { ...prev };
+      if (next[option.code]) {
+        delete next[option.code];
+      } else {
+        next[option.code] = option;
+      }
+      return next;
+    });
+  };
 
   const effectiveOptionSide: "Todos" | "CALL" | "PUT" =
     active === "Análise CALL" ? "CALL" : active === "Análise PUT" ? "PUT" : filter;
@@ -767,6 +872,17 @@ export default function Home() {
             <button type="button" className="outline-button" onClick={() => window.print()}>
               <Printer size={14} /> Imprimir
             </button>
+
+            {Object.keys(scannerSelectedOptions).length > 0 && (
+              <button
+                type="button"
+                className="outline-button"
+                style={{ borderColor: "rgba(16,185,129,0.5)", color: "#6ee7b7" }}
+                onClick={() => launchMonitorAsBuy(Object.values(scannerSelectedOptions))}
+              >
+                <Eye size={14} /> Monitorar {Object.keys(scannerSelectedOptions).length} como Compra
+              </button>
+            )}
           </div>
         </div>
 
@@ -774,6 +890,7 @@ export default function Home() {
           <table>
             <thead>
               <tr>
+                <th style={{ width: 32 }}>Sel.</th>
                 <th>Contrato</th>
                 <th>Tipo</th>
                 <th>Mod.</th>
@@ -789,18 +906,19 @@ export default function Home() {
                 <th>IV</th>
                 <th>Delta</th>
                 <th>Liquidez</th>
+                <th>Monitorar</th>
               </tr>
             </thead>
             <tbody>
               {isLoading && !hasLiveOpcoesNet ? (
                 <tr>
-                  <td colSpan={15} className="empty-cell">
+                  <td colSpan={17} className="empty-cell">
                     Carregando cadeia real de opções de {selectedUnderlying} em opcoes.net.br...
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={15} className="empty-cell">
+                  <td colSpan={17} className="empty-cell">
                     Nenhum contrato corresponde aos filtros atuais. Tente desmarcar &ldquo;Com negócios&rdquo; ou trocar o vencimento/ativo.
                   </td>
                 </tr>
@@ -815,6 +933,14 @@ export default function Home() {
                       }
                     }}
                   >
+                    <td onClick={e => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(scannerSelectedOptions[option.code])}
+                        onChange={() => toggleScannerMonitorSelection(option)}
+                        aria-label={`Selecionar ${option.code} para monitorar como compra`}
+                      />
+                    </td>
                     <td>
                       <div className="asset">
                         <b>{option.code}</b>
@@ -844,6 +970,22 @@ export default function Home() {
                       <Pill tone={option.liquidity === "Alta" ? "up" : option.liquidity === "Baixa" ? "down" : "neutral"}>
                         {option.liquidity}
                       </Pill>
+                    </td>
+                    <td onClick={e => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="outline-button"
+                        style={{ padding: "4px 8px", fontSize: "11px" }}
+                        disabled={option.premiumRaw == null || option.strikeRaw == null}
+                        title={
+                          option.premiumRaw == null
+                            ? "Sem cotação observada para monitorar como compra"
+                            : "Começar a monitorar esta opção gravando como compra simulada realista"
+                        }
+                        onClick={() => launchMonitorAsBuy([option])}
+                      >
+                        <Eye size={12} /> Monitorar
+                      </button>
                     </td>
                   </tr>
                 ))
@@ -2135,7 +2277,12 @@ export default function Home() {
           {active === "Análise PUT" && renderCallOrPutStudy("PUT")}
           {active === "Volatilidade" && renderVolatilityModule()}
           {active === "Ranking" && renderRankingModule()}
-          {active === "Simulação de Operações" && <OptionsPaperSimulator />}
+          {active === "Simulação de Operações" && (
+            <OptionsPaperSimulator
+              initialMonitorSeeds={pendingMonitorSeeds}
+              onConsumeInitialMonitorSeeds={() => setPendingMonitorSeeds([])}
+            />
+          )}
           {active === "Auditoria & Fontes" && renderQualityAuditModule()}
         </div>
 

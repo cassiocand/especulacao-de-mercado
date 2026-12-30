@@ -12,6 +12,8 @@ import {
   evaluatePositionMetrics,
   evaluatePreTradeGuardrails,
   type NormalizedOptionQuote,
+  rankMostFavorableOptions,
+  scoreOptionFavorability,
   scoreOptionLiquidity,
   sortMostTradedOptions,
 } from "@shared/optionsSimulator";
@@ -286,6 +288,77 @@ describe("Motor Quantitativo BSM, Liquidez e Guardrails (determinístico)", () =
       now: FIXED_NOW,
     });
     expect(spreadChecks.map(c => c.code)).toContain("EXCESSIVE_SPREAD");
+  });
+
+  it("ranqueia a opção mais favorável independente do setor e desqualifica contratos sem liquidez ou com DTE < 7", () => {
+    const energyOpt = makeQuote({
+      symbol: "EQTLF350",
+      underlyingSymbol: "EQTL3",
+      sector: "Distribuição de energia",
+      optionType: "CALL",
+      strike: 35,
+      spotPrice: 35,
+      dte: 35,
+      financialVolume: 2_800_000,
+      tradesCount: 310,
+      last: 1.65,
+      bid: 1.62,
+      ask: 1.68,
+    });
+    const bankPut = makeQuote({
+      symbol: "ITUBR340",
+      underlyingSymbol: "ITUB4",
+      sector: "Bancos",
+      optionType: "PUT",
+      strike: 34,
+      spotPrice: 34,
+      dte: 28,
+      financialVolume: 1_900_000,
+      tradesCount: 220,
+      last: 1.25,
+      bid: 1.22,
+      ask: 1.28,
+    });
+    const shortDteOpt = makeQuote({
+      symbol: "PETRF400",
+      underlyingSymbol: "PETR4",
+      sector: "Petróleo",
+      dte: 4,
+      financialVolume: 5_000_000,
+      tradesCount: 800,
+    });
+    const noVolumeOpt = makeQuote({
+      symbol: "VALEF600",
+      underlyingSymbol: "VALE3",
+      sector: "Mineração",
+      financialVolume: null,
+      financialVolumeStatus: "INDISPONIVEL",
+      tradesCount: 1,
+    });
+
+    const evalShortDte = scoreOptionFavorability(shortDteOpt);
+    expect(evalShortDte.eligible).toBe(false);
+    expect(evalShortDte.disqualificationReasons.join(" ")).toContain("7d");
+
+    const evalNoVol = scoreOptionFavorability(noVolumeOpt);
+    expect(evalNoVol.eligible).toBe(false);
+
+    const rankedAll = rankMostFavorableOptions([shortDteOpt, noVolumeOpt, bankPut, energyOpt], {
+      optionType: "ALL",
+      limit: 5,
+    });
+    expect(rankedAll).toHaveLength(2);
+    expect(rankedAll[0].option.symbol).toBe("EQTLF350");
+    expect(rankedAll[0].option.sector).toBe("Distribuição de energia");
+    expect(rankedAll[0].evaluation.score).toBeGreaterThan(50);
+
+    const rankedPuts = rankMostFavorableOptions([shortDteOpt, bankPut, energyOpt], {
+      optionType: "PUT",
+      limit: 5,
+    });
+    expect(rankedPuts).toHaveLength(1);
+    expect(rankedPuts[0].option.symbol).toBe("ITUBR340");
+    expect(rankedPuts[0].option.sector).toBe("Bancos");
   });
 });
 

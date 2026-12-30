@@ -1,7 +1,11 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import {
+  DEFAULT_BROKERAGE_FEE_BRL,
+  DEFAULT_SLIPPAGE_PERCENT,
+  FAVORABILITY_DISCLAIMER,
   type NormalizedOptionQuote,
+  rankMostFavorableOptions,
   roundTo,
 } from "@shared/optionsSimulator";
 import { ENV } from "./_core/env";
@@ -58,6 +62,29 @@ const closePositionSchema = z.object({
   brokerageFee: z.number().min(0).max(5_000).optional(),
   slippagePercent: z.number().min(0).max(50).optional(),
   reason: z.string().trim().max(300).optional(),
+});
+
+const monitorBuyItemSchema = z.object({
+  symbol: z.string().trim().regex(B3_OPTION_SYMBOL_REGEX, "Ticker da opção inválido"),
+  underlyingSymbol: z.string().trim().regex(B3_UNDERLYING_REGEX, "Ativo-objeto B3 inválido"),
+  optionType: z.enum(["CALL", "PUT"]),
+  strike: z.number().positive("Strike deve ser positivo").max(100_000),
+  expirationDate: z.string().trim().regex(ISO_DATE_REGEX, "Data de vencimento inválida (YYYY-MM-DD)"),
+  quantity: z.number().int().min(1).max(1_000_000).optional(),
+  price: z.number().positive().max(100_000).optional(),
+  priceSource: z.enum(["BID", "ASK", "MID", "LAST", "MANUAL"]).optional(),
+  thesis: z.string().trim().max(600).optional(),
+});
+
+const monitorBuyBatchSchema = z.object({
+  items: z.array(monitorBuyItemSchema).min(1, "Selecione ao menos 1 opção para monitorar").max(25, "Limite máximo de 25 opções por lote"),
+  defaultQuantity: z.number().int().min(1).max(1_000_000).default(100),
+  brokerageFee: z.number().min(0).max(5_000).default(DEFAULT_BROKERAGE_FEE_BRL),
+  slippagePercent: z.number().min(0).max(50).default(DEFAULT_SLIPPAGE_PERCENT),
+  stopLossPct: z.number().min(1).max(99).nullable().optional(),
+  takeProfitPct: z.number().min(1).max(1000).nullable().optional(),
+  simulationConfirmed: z.boolean(),
+  executionMode: z.enum(["PAPER_TRADING", "LIVE"]).optional(),
 });
 
 type RateLimitBucket = {
@@ -195,6 +222,54 @@ export function createPaperTradingRouter(deps: PaperTradingRoutesDeps = {}) {
       res.status(500).json({
         error: "OPTIONS_MOST_TRADED_ERROR",
         message: error instanceof Error ? error.message : "Erro ao carregar opções mais negociadas.",
+      });
+    }
+  });
+
+  // 1b. GET /api/options/most-favorable (Cross-sector quantitative suggestion)
+  router.get("/options/most-favorable", async (req, res) => {
+    try {
+      const rawUnderlyings = typeof req.query.underlyings === "string" ? req.query.underlyings : "";
+      const underlyings = rawUnderlyings
+        ? rawUnderlyings
+            .split(",")
+            .map(s => s.trim().toUpperCase())
+            .filter(s => B3_UNDERLYING_REGEX.test(s))
+        : undefined;
+      const rawType = typeof req.query.type === "string" ? req.query.type.toUpperCase() : "ALL";
+      const optionType = rawType === "CALL" || rawType === "PUT" ? rawType : "ALL";
+      const rawLimit = typeof req.query.limit === "string" ? Number(req.query.limit) : 8;
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 && rawLimit <= 30 ? rawLimit : 8;
+      const forceRefresh = req.query.forceRefresh === "true";
+
+      const mostTraded = await fetchMostTraded({
+        underlyings,
+        limit: 250,
+        forceRefresh,
+        now: getNow(),
+      });
+
+      const ranked = rankMostFavorableOptions(mostTraded.options, { optionType, limit });
+      const bestCall = rankMostFavorableOptions(mostTraded.options, { optionType: "CALL", limit: 1 })[0] ?? null;
+      const bestPut = rankMostFavorableOptions(mostTraded.options, { optionType: "PUT", limit: 1 })[0] ?? null;
+
+      return res.json({
+        mode: "PAPER_TRADING_ONLY",
+        fetchedAt: mostTraded.fetchedAt,
+        underlyingsQueried: mostTraded.underlyingsQueried,
+        dataStatus: mostTraded.dataStatus,
+        sourceSummary: mostTraded.sourceSummary,
+        limitationNotice: mostTraded.limitationNotice,
+        disclaimer: FAVORABILITY_DISCLAIMER,
+        bestOverall: ranked[0] ?? null,
+        bestCall,
+        bestPut,
+        suggestions: ranked,
+      });
+    } catch (error) {
+      return res.status(500).json({
+        error: "MOST_FAVORABLE_ERROR",
+        message: error instanceof Error ? error.message : "Erro ao calcular opção mais favorável.",
       });
     }
   });
@@ -380,6 +455,143 @@ export function createPaperTradingRouter(deps: PaperTradingRoutesDeps = {}) {
         message: error instanceof Error ? error.message : "Erro ao registrar simulação.",
       });
     }
+  });
+
+  // 5b. POST /api/paper-trading/monitor-buy (Monitor 1 or multiple options recorded as realistic simulated BUY)
+  router.post("/paper-trading/monitor-buy", async (req, res) => {
+    const parsed = monitorBuyBatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "VALIDATION_ERROR",
+        message: parsed.error.issues.map(i => i.message).join("; "),
+        issues: parsed.error.issues,
+      });
+    }
+
+    const batch = parsed.data;
+    const now = getNow();
+    const { actor, userId } = await resolveActor(req);
+
+    if (ENV.paperTradingOnly && batch.executionMode === "LIVE") {
+      return res.status(403).json({
+        error: "PAPER_TRADING_ONLY_ENFORCED",
+        message: "Envio de ordens reais desativado (PAPER_TRADING_ONLY=true). O monitoramento grava exclusivamente em modo SIMULAÇÃO.",
+      });
+    }
+
+    if (!batch.simulationConfirmed) {
+      return res.status(400).json({
+        error: "CONFIRMATION_REQUIRED",
+        message: "Confirme que o monitoramento será registrado somente como SIMULAÇÃO (nenhuma ordem real será enviada à corretora).",
+      });
+    }
+
+    const { quotesBySymbol } = await loadQuotesForOpenPositions(now);
+    const registered: Array<{
+      symbol: string;
+      orderId: string;
+      positionId: string;
+      quantity: number;
+      effectivePrice: number;
+      warnings: string[];
+    }> = [];
+    const skipped: Array<{ symbol: string; reason: string }> = [];
+
+    for (const item of batch.items) {
+      const symbol = item.symbol.toUpperCase();
+      const underlyingSymbol = item.underlyingSymbol.toUpperCase();
+
+      const quote = await lookupOption(symbol, {
+        underlyingHint: underlyingSymbol,
+        expirationDate: item.expirationDate,
+        now,
+      }).catch(() => null);
+
+      const resolvedPrice = item.price ?? quote?.ask ?? quote?.last ?? quote?.mid ?? null;
+      if (resolvedPrice == null || !(resolvedPrice > 0)) {
+        skipped.push({
+          symbol,
+          reason: "Sem cotação observada válida (> R$ 0,00) para gravar a compra simulada.",
+        });
+        continue;
+      }
+
+      const resolvedSource =
+        item.priceSource ??
+        (quote?.ask != null ? "ASK" : quote?.last != null ? "LAST" : quote?.mid != null ? "MID" : "MANUAL");
+      const qty = item.quantity ?? batch.defaultQuantity;
+      const technicalStop =
+        batch.stopLossPct != null ? roundTo(Math.max(0.01, resolvedPrice * (1 - batch.stopLossPct / 100)), 2) : null;
+      const priceTarget =
+        batch.takeProfitPct != null ? roundTo(resolvedPrice * (1 + batch.takeProfitPct / 100), 2) : null;
+
+      try {
+        const result = paperService.simulateOrder({
+          input: {
+            symbol,
+            underlyingSymbol,
+            optionType: item.optionType,
+            strike: item.strike,
+            expirationDate: item.expirationDate,
+            side: "COMPRA",
+            actionType: "ABRIR",
+            quantity: qty,
+            price: resolvedPrice,
+            priceSource: resolvedSource,
+            brokerageFee: batch.brokerageFee,
+            slippagePercent: batch.slippagePercent,
+            thesis:
+              item.thesis?.trim() ||
+              `Monitoramento gravado como compra simulada realista (${quote?.sector ?? "B3"})`,
+            technicalStop,
+            priceTarget,
+            maxAcceptedLoss: roundTo(qty * resolvedPrice, 2),
+            simulationConfirmed: true,
+            executionMode: "PAPER_TRADING",
+          },
+          quote,
+          actor,
+          userId,
+          sector: quote?.sector ?? "B3",
+          now,
+          quotesBySymbol,
+        });
+        quotesBySymbol[symbol] = quote;
+        registered.push({
+          symbol,
+          orderId: result.order.id,
+          positionId: result.position.id,
+          quantity: qty,
+          effectivePrice: result.order.effectivePrice,
+          warnings: result.warnings.map(w => w.message),
+        });
+      } catch (error) {
+        skipped.push({
+          symbol,
+          reason: error instanceof Error ? error.message : "Não foi possível gravar a compra simulada.",
+        });
+      }
+    }
+
+    if (registered.length === 0) {
+      return res.status(400).json({
+        error: "MONITOR_BUY_NONE_REGISTERED",
+        message: skipped[0]?.reason ?? "Nenhuma opção pôde ser gravada em simulação.",
+        skipped,
+      });
+    }
+
+    const evaluated = paperService.evaluatePortfolio({ quotesBySymbol, now });
+    return res.status(201).json({
+      mode: "PAPER_TRADING",
+      disclaimer:
+        "Monitoramento gravado exclusivamente como COMPRA SIMULADA (Paper Trading). Nenhuma ordem real foi enviada à corretora.",
+      registeredCount: registered.length,
+      skippedCount: skipped.length,
+      registered,
+      skipped,
+      riskSummary: evaluated.risk,
+    });
   });
 
   // 6. GET /api/paper-trading/orders
